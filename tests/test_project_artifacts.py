@@ -392,6 +392,55 @@ class ProjectArtifactsTest(unittest.TestCase):
                 rf"HW-2\.{idx}.*(PENDING|PASSED)",
                 f"Expected HW-2.{idx} status in README.md",
             )
+        self.assertIn("Gate 3 Hardware Acceptance Matrix", readme)
+        for idx in range(1, 5):
+            self.assertRegex(
+                readme,
+                rf"HW-3\.{idx}.*PENDING",
+                f"Expected HW-3.{idx} marked PENDING in README.md",
+            )
+        self.assertIn("executionpolicy", readme_lower)
+
+    def test_milestone3b_state_changing_scripts_preview_and_safety(self) -> None:
+        scripts_dir = SD_TEMPLATE_DIR / "scripts"
+        required_m3b = [
+            "win-set-static-nic.ps1",
+            "win-setup-smb-share.ps1",
+        ]
+        forbidden_destructive_patterns = [
+            re.compile(r"Get-NetIPAddress\s*\|\s*Remove-NetIPAddress", re.IGNORECASE),
+            re.compile(r"Get-SmbShare\s*\|\s*Remove-SmbShare", re.IGNORECASE),
+            re.compile(r"-ResetServerAddresses", re.IGNORECASE),
+            re.compile(r"ExecutionPolicy\s+Bypass", re.IGNORECASE),
+        ]
+
+        for filename in required_m3b:
+            ps1_path = scripts_dir / filename
+            sidecar_path = ps1_path.with_suffix(".json")
+            self.assertTrue(ps1_path.is_file(), f"Missing M3b script: {filename}")
+            self.assertTrue(sidecar_path.is_file(), f"Missing M3b sidecar: {sidecar_path.name}")
+
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(sidecar["os"], "windows")
+            self.assertEqual(sidecar["mode"], "drive")
+            self.assertEqual(sidecar["openShell"], "run_dialog")
+            self.assertIs(sidecar["admin"], True, f"{filename} must require admin=true")
+            self.assertIs(
+                sidecar["autoApproveUac"],
+                False,
+                f"{filename} must default autoApproveUac=false",
+            )
+            self.assertIs(sidecar["keepOpen"], True)
+            self.assertIs(sidecar["confirmButton"], True)
+
+            text = ps1_path.read_text(encoding="utf-8")
+            self.assertIn("PREVIEW", text.upper(), f"{filename} must display a clear preview")
+            self.assertIn("Read-Host", text, f"{filename} must prompt operator before applying by default")
+            for pat in forbidden_destructive_patterns:
+                self.assertIsNone(
+                    pat.search(text),
+                    f"Forbidden blanket destructive pattern {pat.pattern!r} in {filename}",
+                )
 
 
 if __name__ == "__main__":

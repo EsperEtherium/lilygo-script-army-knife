@@ -1281,22 +1281,30 @@ async function handleSubmitCatalogScript(event) {
     }
     const includesAutoUac = Boolean(res.includesAutoUac);
     const displayName = entry.name || entry.filename;
+    const initialStage = res.stage || 'awaiting_button';
+    const awaitingConfirm = initialStage === 'awaiting_button';
     state.activeRun = {
       runId: res.runId,
       actionId: res.actionId || 'run_catalog_script',
       label: displayName,
-      stage: res.stage || 'awaiting_button',
+      stage: initialStage,
       percent: 0,
       includesAutoUac,
       approvalKeystrokeSent: false,
       detail: includesAutoUac
         ? 'Includes automatic UAC approval — awaiting physical button confirmation'
-        : 'Awaiting physical button confirmation',
+        : awaitingConfirm
+          ? 'Awaiting physical button confirmation'
+          : initialStage === 'delivering_shell'
+            ? 'Delivering shell launch shortcut...'
+            : 'Typing HID keystrokes...',
     };
     addLog(
       includesAutoUac
         ? `Submitted ${displayName} (${entry.filename}, run ${res.runId}) — Includes automatic UAC approval; press GPIO0 on dongle to confirm.`
-        : `Submitted ${displayName} (${entry.filename}, run ${res.runId}); press GPIO0 on dongle to confirm.`,
+        : awaitingConfirm
+          ? `Submitted ${displayName} (${entry.filename}, run ${res.runId}); press GPIO0 on dongle to confirm.`
+          : `Started ${displayName} (${entry.filename}, run ${res.runId}, stage=${initialStage}).`,
       includesAutoUac ? 'warn' : 'info',
     );
   } catch (err) {

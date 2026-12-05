@@ -1,0 +1,61 @@
+{
+  "name": "Windows Static IPv4 NIC Setup",
+  "description": "Preview-first static IPv4 configuration for one target adapter while preserving unrelated NICs, IPv6, and omitted gateway/DNS settings.",
+  "os": "windows",
+  "mode": "drive",
+  "openShell": "run_dialog",
+  "admin": true,
+  "autoApproveUac": false,
+  "keepOpen": true,
+  "confirmButton": true,
+  "params": [
+    {
+      "name": "InterfaceAlias",
+      "label": "Adapter Name (InterfaceAlias)",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "Ethernet",
+      "required": true
+    },
+    {
+      "name": "IPv4Address",
+      "label": "Static IPv4 Address",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "192.168.10.50",
+      "required": true
+    },
+    {
+      "name": "PrefixLength",
+      "label": "Prefix Length (CIDR)",
+      "type": "text",
+      "defaultValue": "24",
+      "placeholder": "24",
+      "required": true
+    },
+    {
+      "name": "DefaultGateway",
+      "label": "Default Gateway (optional — blank preserves current)",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "192.168.10.1",
+      "required": false
+    },
+    {
+      "name": "DnsServers",
+      "label": "IPv4 DNS Servers, comma-separated (optional — blank preserves current)",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "192.168.10.1,1.1.1.1",
+      "required": false
+    },
+    {
+      "name": "Apply",
+      "label": "Execution Mode (no=prompt after preview, preview=dry-run only, yes=apply)",
+      "type": "text",
+      "defaultValue": "no",
+      "placeholder": "no",
+      "required": false
+    }
+  ]
+}

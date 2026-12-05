@@ -1,8 +1,8 @@
 # LilyGO Script Army Knife
 
-Standalone ESP32-S3 USB HID + Read-Only microSD firmware and zero-build Offline Web Bluetooth PWA for the **LILYGO T-Dongle-S3** (**Milestone 1: Hardware Smoke Test**).
+Standalone ESP32-S3 USB HID + microSD script launcher and zero-build Offline Web Bluetooth PWA for the **LILYGO T-Dongle-S3** (**Milestones 1–3: Hardware Smoke Test, Safe `BLE_EDIT`, and Attended Windows/Linux Script Execution**).
 
-> **Safety & Milestone 1 Scope:** Milestone 1 exposes read-only microSD catalog browsing (`list_scripts`), read-only USB Mass Storage, device status/config queries (`get_status`, `get_config`), remote `abort_run`, and one physically confirmed single-line smoke-test action (`type_test_label`, no Enter). There is **no** standalone `send_uac_yes` command or remote `"Send Alt+Y"` control anywhere in the firmware or PWA.
+> **Safety & Elevation Rules:** There is **no** standalone `send_uac_yes` command or remote approval button anywhere in the firmware or PWA. Opt-in automatic UAC approval defaults **off** (`autoApproveUac: false`) and is restricted strictly to allowlisted Windows `admin: true` drive catalog scripts (never Quick Type, `type_test_label`, Linux, or group runs), always displaying `"Includes automatic UAC approval"` on both the PWA and dongle LCD, requiring a fresh physical `GPIO0` press, attempting approval at most once, and reporting `"Approval keystroke sent"` separately from `"HID reports sent"`.
 
 ---
 
@@ -162,3 +162,30 @@ Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script bi
 - [x] **HW-2.1 Atomic `BLE_EDIT` Mode Transition, Callback Drain & File Round-Trip (`PASSED`):** Entered `BLE_EDIT` from PWA; confirmed read-only `TDONGLE` detached and LED turned Solid Amber; created/edited scripts over BLE; exited `BLE_EDIT` back to `RUN` and confirmed `TDONGLE` cleanly re-attached in Windows File Explorer via SCSI sense + USB soft-reattach with updated files intact.
 - [x] **HW-2.2 `BLE_EDIT` Mid-Transfer Disconnect Recovery & Zero Replay (`PASSED`):** Dropped BLE during `BLE_EDIT` / write; confirmed dongle cleaned up partial `.tmp` state, automatically returned to `RUN` with `TDONGLE` re-attached, PWA reset to `20 B` baseline, and reconnecting never replayed cancelled writes.
 - [x] **HW-2.3 Hardware-Gated Negotiated Frame Size (`>20 B` Opt-In & Fallback) (`PASSED`):** Confirmed sessions start on `20 B` baseline, enabling **"Use Negotiated Larger Frames (>20 B)"** switches to negotiated larger frames (`180 B`) with clean transfers, and disabling/disconnecting cleanly resets to `20 B`.
+
+---
+
+## 10. Milestone 3 Script Execution, PowerShell `ExecutionPolicy` & Auto-UAC Notes
+
+- **Windows Drive & Marker Verification:** Windows `.ps1` and `.bat`/`.cmd` actions locate the microSD drive by matching **both** `volumeLabel` (`TDONGLE`) **and** `/.scriptknife-media.json` (`{"marker":"lilygo-script-army-knife","schema":1}`). If `0` or `>1` drives match, the launcher prints a clear error and aborts without executing anything.
+- **Operator-Managed PowerShell `ExecutionPolicy` (No Automatic Bypass):** Firmware intentionally **never** injects `-ExecutionPolicy Bypass`. Ensure your target Windows test PC is configured for your lab/provisioning policy before running `.ps1` scripts from removable media — for example:
+  - Sign `.ps1` scripts with a trusted code-signing certificate (`AllSigned` / `RemoteSigned`), **or**
+  - Configure user/machine policy on the attended test machine (`Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned`).
+- **Linux `hid_b64` Launcher (`<= 4096 B`):** Streams the script into a per-run `mktemp` file with `chmod 700` and an `EXIT` cleanup trap (`rm -f "$f"`), never using a fixed `/tmp` filename.
+- **Explicit `appendEnter` & Multiline Rules:** `appendEnter` is controlled explicitly in the PWA (independent of `keepOpen`). Multiline input (`allowMultiline`) defaults **off**; when enabled for `Quick Type` or `hid_raw`, trailing line breaks are stripped so they never submit the final line unless `appendEnter` is checked.
+- **Opt-In Automatic UAC Approval Limitations:**
+  - Defaults **off** (`autoApproveUac: false` on all starter scripts).
+  - Allowed only on Windows `admin: true` `drive` (`run_dialog`) catalog scripts. Before running, both the PWA and dongle LCD display the script name and **`"Includes automatic UAC approval"`** and require a fresh physical `GPIO0` press.
+  - Sends at most one approval attempt after `uacDelayMs` (cancelled immediately on physical abort, remote STOP, or BLE disconnect) and reports **`"Approval keystroke sent"`** separately from **`"HID reports sent"`**.
+  - **Limitations:** The dongle **cannot** identify the UAC dialog, verify which program requested elevation, or confirm that elevation succeeded. Windows credential/password prompts always require the operator at the PC.
+
+---
+
+## 11. Gate 3 Hardware Acceptance Matrix (`PENDING — Attended Test Hosts`)
+
+> Attended validation on one known Windows test PC and one Linux host before unlocking Milestone 4 (`USB_WRITE`).
+
+- [ ] **HW-3.1 Read-Only Windows Diagnostics (`PENDING`):** On an attended Windows test PC, run `win-net-diag.ps1` from the PWA; verify volume+marker lookup succeeds, verify removing `.scriptknife-media.json` or attaching a second matching volume fails clearly, and confirm no `ExecutionPolicy Bypass` is injected.
+- [ ] **HW-3.2 Read-Only Linux Diagnostics (`PENDING`):** On an attended Linux host with a focused terminal (or `Ctrl+Alt+T`), run `linux-net-diag.sh`; verify `mktemp` creates a `700`-mode temp script, runs cleanly, and removes it on exit.
+- [ ] **HW-3.3 Manual Elevation & Previewed State Changes (`PENDING`):** Run `win-set-static-nic.ps1` and `win-setup-smb-share.ps1` (default `autoApproveUac: false`) on a test Windows PC/VM; verify operator manually approves UAC at the PC, verify the before/after preview renders before any change, verify declining (`N`) leaves settings untouched, and verify applying (`YES`) preserves unrelated NICs, IPv6, omitted gateway/DNS, unrelated SMB shares, and existing NTFS ACLs.
+- [ ] **HW-3.4 Attended Opt-In Automatic UAC Evaluation (`PENDING` — One Known Windows Test PC):** Test an explicitly allowlisted Windows admin catalog script across all 4 cases: (1) expected consent flow (`autoApproveUac: true`) showing `"Includes automatic UAC approval"` on PWA + LCD, fresh `GPIO0` press, single attempt, and separate `"Approval keystroke sent"` vs `"HID reports sent"`; (2) `autoApproveUac: false` (default) sending zero approval keystrokes; (3) delayed/missing UAC prompt performing at most one attempt without blind retries; and (4) physical abort, remote STOP, or BLE disconnect during `uacDelayMs` cancelling the unsent approval keystroke with zero replay on reconnect.

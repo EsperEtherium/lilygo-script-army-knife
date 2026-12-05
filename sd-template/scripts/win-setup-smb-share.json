@@ -1,0 +1,53 @@
+{
+  "name": "Windows SMB Folder Share Setup",
+  "description": "Preview-first SMB folder share creation and access grant while preserving unrelated shares and existing NTFS ACLs.",
+  "os": "windows",
+  "mode": "drive",
+  "openShell": "run_dialog",
+  "admin": true,
+  "autoApproveUac": false,
+  "keepOpen": true,
+  "confirmButton": true,
+  "params": [
+    {
+      "name": "ShareName",
+      "label": "SMB Share Name",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "TransferShare",
+      "required": true
+    },
+    {
+      "name": "FolderPath",
+      "label": "Local Folder Path",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "C:\\Shared\\Transfer",
+      "required": true
+    },
+    {
+      "name": "GrantAccount",
+      "label": "Account to Grant SMB Access",
+      "type": "text",
+      "defaultValue": "Administrators",
+      "placeholder": "Administrators",
+      "required": false
+    },
+    {
+      "name": "AccessRight",
+      "label": "SMB Access Right (Read | Change | Full)",
+      "type": "text",
+      "defaultValue": "Read",
+      "placeholder": "Read",
+      "required": false
+    },
+    {
+      "name": "Apply",
+      "label": "Execution Mode (no=prompt after preview, preview=dry-run only, yes=apply)",
+      "type": "text",
+      "defaultValue": "no",
+      "placeholder": "no",
+      "required": false
+    }
+  ]
+}
