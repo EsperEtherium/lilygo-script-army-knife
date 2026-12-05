@@ -975,7 +975,13 @@ export class ScriptKnifeBleClient {
       { path },
       { timeoutMs: this.#fileTransferTimeoutMs() },
     );
-    const contentBase64 = typeof data?.contentBase64 === 'string' ? data.contentBase64 : '';
+    if (typeof data?.contentBase64 !== 'string') {
+      throw new BleProtocolError(
+        'Device read_file response missing contentBase64',
+        'INVALID_RESPONSE',
+      );
+    }
+    const contentBase64 = data.contentBase64;
     const bytes = base64ToBytes(contentBase64);
     return {
       path: typeof data?.path === 'string' ? data.path : path,

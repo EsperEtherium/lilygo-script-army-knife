@@ -102,6 +102,7 @@ const els = {
 };
 
 const state = {
+  sessionEpoch: 0,
   connected: false,
   connecting: false,
   submitting: false,
@@ -122,7 +123,16 @@ const state = {
 };
 
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+function isStaleSession(epoch) {
+  return epoch !== state.sessionEpoch || !bleClient.isConnected();
+}
+
+function parseIntOr(raw, fallback) {
+  const n = Number.parseInt(raw, 10);
+  return Number.isFinite(n) ? n : fallback;
+}
 
 const bleClient = new ScriptKnifeBleClient({
   onConnect: (info) => {
@@ -660,8 +670,11 @@ function handleModeChanged(evt) {
   renderAll();
 
   if (newMode === 'RUN' && bleClient.isConnected() && !state.modeChanging) {
+    const epoch = state.sessionEpoch;
     refreshDeviceState().catch((err) => {
-      addLog(`Post-RUN refresh failed: ${err.message}`, 'warn');
+      if (!isStaleSession(epoch)) {
+        addLog(`Post-RUN refresh failed: ${err.message}`, 'warn');
+      }
     });
   }
 }
@@ -670,6 +683,7 @@ function handleDisconnect(info) {
   const hadActive = isRunActive(state.activeRun);
   const wasEditing = isBleEditMode() || state.editBusy || state.modeChanging;
 
+  state.sessionEpoch += 1;
   state.connected = false;
   state.connecting = false;
   state.submitting = false;
@@ -705,8 +719,16 @@ async function refreshDeviceState() {
   if (!bleClient.isConnected()) {
     return;
   }
+  const epoch = state.sessionEpoch;
   const status = await bleClient.getStatus();
+  if (isStaleSession(epoch)) {
+    return;
+  }
   state.status = status;
+  state.largerFramesEnabled = Boolean(
+    (status.chunkMaxBytes ?? BLE_BASELINE_CHUNK_BYTES) > BLE_BASELINE_CHUNK_BYTES &&
+      bleClient.getChunkMaxBytes() > BLE_BASELINE_CHUNK_BYTES,
+  );
   state.activeRun = status.activeRun || state.activeRun;
   if (!status.activeRun && isRunActive(state.activeRun)) {
     state.activeRun = null;
@@ -714,14 +736,21 @@ async function refreshDeviceState() {
 
   const [scriptsRes, configRes] = await Promise.all([
     bleClient.listScripts().catch((err) => {
-      addLog(`Failed to load script catalog: ${err.message}`, 'warn');
+      if (!isStaleSession(epoch)) {
+        addLog(`Failed to load script catalog: ${err.message}`, 'warn');
+      }
       return { scripts: [] };
     }),
     bleClient.getConfig().catch((err) => {
-      addLog(`Failed to load device config: ${err.message}`, 'warn');
+      if (!isStaleSession(epoch)) {
+        addLog(`Failed to load device config: ${err.message}`, 'warn');
+      }
       return null;
     }),
   ]);
+  if (isStaleSession(epoch)) {
+    return;
+  }
 
   state.scripts = Array.isArray(scriptsRes?.scripts) ? scriptsRes.scripts : [];
   state.config = configRes;
@@ -740,12 +769,20 @@ async function handleConnectClick() {
 
   try {
     const info = await bleClient.connect();
+    state.sessionEpoch += 1;
     state.connected = true;
     state.connecting = false;
     state.deviceName = info.name;
     state.editorStatusText = 'Connected at 20 B baseline. Select a script to preview or enter BLE_EDIT.';
     await refreshDeviceState();
   } catch (err) {
+    if (bleClient.isConnected()) {
+      try {
+        await bleClient.disconnect();
+      } catch {
+        // Ignore teardown error while surfacing original connect failure.
+      }
+    }
     state.connected = false;
     state.connecting = false;
     addLog(`Connection failed: ${err.message}`, 'error');
@@ -761,10 +798,17 @@ async function handleRefreshClick() {
   if (!bleClient.isConnected()) {
     return;
   }
+  const epoch = state.sessionEpoch;
   try {
     await refreshDeviceState();
+    if (isStaleSession(epoch)) {
+      return;
+    }
     addLog('Status and microSD catalog refreshed.');
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     addLog(`Refresh failed: ${err.message}`, 'error');
   }
 }
@@ -773,9 +817,13 @@ async function handleStopClick() {
   if (!bleClient.isConnected()) {
     return;
   }
+  const epoch = state.sessionEpoch;
   const targetRunId = state.activeRun?.runId || '';
   try {
     const res = await bleClient.abortRun(targetRunId);
+    if (isStaleSession(epoch)) {
+      return;
+    }
     addLog(
       res.aborted
         ? `Remote STOP acknowledged for run ${targetRunId || '(active)'}.`
@@ -783,6 +831,9 @@ async function handleStopClick() {
       'warn',
     );
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     addLog(`STOP failed: ${err.message}`, 'error');
   }
 }
@@ -801,11 +852,15 @@ async function handleSubmitLabel(event) {
     return;
   }
 
+  const epoch = state.sessionEpoch;
   state.submitting = true;
   renderConnectionAndStatus();
 
   try {
     const res = await bleClient.submitAction('type_test_label', { label });
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.activeRun = {
       runId: res.runId,
       actionId: res.actionId,
@@ -816,8 +871,14 @@ async function handleSubmitLabel(event) {
     };
     addLog(`Submitted type_test_label (run ${res.runId}); press GPIO0 on dongle to confirm.`, 'info');
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     addLog(`Submit rejected: ${err.message}`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.submitting = false;
     renderConnectionAndStatus();
     renderRunState();
@@ -829,6 +890,7 @@ async function handleToggleEditMode() {
   if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
     return;
   }
+  const epoch = state.sessionEpoch;
   const targetMode = isBleEditMode() ? 'RUN' : 'BLE_EDIT';
   state.modeChanging = true;
   state.editorErrorText = '';
@@ -836,6 +898,9 @@ async function handleToggleEditMode() {
 
   try {
     const res = await bleClient.setMode(targetMode);
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.status = {
       ...(state.status || {}),
       mode: res.mode || targetMode,
@@ -850,10 +915,19 @@ async function handleToggleEditMode() {
       targetMode === 'BLE_EDIT' ? 'warn' : 'ok',
     );
     await refreshDeviceState();
+    if (isStaleSession(epoch)) {
+      return;
+    }
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editorErrorText = `Mode change failed: ${err.message}`;
     addLog(`set_mode(${targetMode}) failed: ${err.message}`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.modeChanging = false;
     renderAll();
   }
@@ -870,6 +944,7 @@ async function loadFileIntoEditor(path) {
     return;
   }
 
+  const epoch = state.sessionEpoch;
   state.editBusy = true;
   state.editorErrorText = '';
   state.selectedPath = trimmed;
@@ -879,16 +954,34 @@ async function loadFileIntoEditor(path) {
 
   try {
     const res = await bleClient.readFile(trimmed);
-    els.editorContent.value = utf8Decoder.decode(res.bytes);
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    let decodedText;
+    try {
+      decodedText = utf8Decoder.decode(res.bytes);
+    } catch {
+      state.editorErrorText = 'File is not valid UTF-8 and cannot be safely edited in the text editor.';
+      state.editorStatusText = `Skipped non-UTF-8 file ${res.path}.`;
+      addLog(`read_file(${trimmed}) rejected: file is not valid UTF-8.`, 'error');
+      return;
+    }
+    els.editorContent.value = decodedText;
     state.editorStatusText = `Loaded ${res.path} (${res.sizeBytes} B) — ${
       isBleEditMode() ? 'editable' : 'read-only preview'
     }.`;
     addLog(`Read ${res.path} (${res.sizeBytes} B).`);
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editorErrorText = `Read failed: ${err.message}`;
     state.editorStatusText = `Could not load ${trimmed}.`;
     addLog(`read_file(${trimmed}) failed: ${err.message}`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editBusy = false;
     renderAll();
   }
@@ -898,6 +991,7 @@ async function loadSidecarIntoEditor(sidecarPath, fallbackName = 'New Script') {
   if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
     return;
   }
+  const epoch = state.sessionEpoch;
   state.editBusy = true;
   state.editorErrorText = '';
   state.selectedPath = sidecarPath;
@@ -907,11 +1001,26 @@ async function loadSidecarIntoEditor(sidecarPath, fallbackName = 'New Script') {
 
   try {
     const res = await bleClient.readFile(sidecarPath);
-    els.editorContent.value = utf8Decoder.decode(res.bytes);
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    let decodedText;
+    try {
+      decodedText = utf8Decoder.decode(res.bytes);
+    } catch {
+      state.editorErrorText = 'File is not valid UTF-8 and cannot be safely edited in the text editor.';
+      state.editorStatusText = `Skipped non-UTF-8 sidecar ${res.path}.`;
+      addLog(`read_file(${sidecarPath}) rejected: sidecar is not valid UTF-8.`, 'error');
+      return;
+    }
+    els.editorContent.value = decodedText;
     state.editorStatusText = `Loaded sidecar ${res.path} (${res.sizeBytes} B).`;
     addLog(`Read sidecar ${res.path} (${res.sizeBytes} B).`);
   } catch (err) {
-    if (err.code === 'NOT_FOUND') {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    if (err.code === 'FILE_NOT_FOUND' || err.code === 'NOT_FOUND') {
       const template = {
         name: fallbackName,
         description: '',
@@ -934,6 +1043,9 @@ async function loadSidecarIntoEditor(sidecarPath, fallbackName = 'New Script') {
       addLog(`read_file(${sidecarPath}) failed: ${err.message}`, 'error');
     }
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editBusy = false;
     renderAll();
   }
@@ -959,6 +1071,19 @@ async function handleLocalFileUpload(event) {
   if (!file) {
     return;
   }
+  if (!isBleEditMode() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+
+  const epoch = state.sessionEpoch;
+  const candidatePath = `/scripts/${file.name}`;
+  if (!isSafeEditablePath(candidatePath)) {
+    state.editorErrorText =
+      `Local file '${file.name}' cannot be uploaded: filename must match /scripts/<safe-name>.(ps1|bat|cmd|sh|txt|json) using ASCII letters, digits, '.', '_', or '-' only.`;
+    addLog(state.editorErrorText, 'error');
+    updateEditorControls();
+    return;
+  }
 
   const maxFileBytes = state.status?.maxFileBytes ?? MAX_EDITABLE_FILE_BYTES;
   if (file.size > maxFileBytes) {
@@ -970,6 +1095,14 @@ async function handleLocalFileUpload(event) {
 
   try {
     const buffer = await file.arrayBuffer();
+    if (
+      isStaleSession(epoch) ||
+      !isBleEditMode() ||
+      !isSdHealthy() ||
+      isAnyEditOperationBusy()
+    ) {
+      return;
+    }
     const bytes = new Uint8Array(buffer);
     if (bytes.length > maxFileBytes) {
       state.editorErrorText = `Local file '${file.name}' exceeds ${maxFileBytes}-byte limit.`;
@@ -977,20 +1110,33 @@ async function handleLocalFileUpload(event) {
       return;
     }
 
-    const candidatePath = `/scripts/${file.name}`;
-    if (isSafeEditablePath(candidatePath)) {
-      els.editorPathInput.value = candidatePath;
-      state.selectedPath = candidatePath;
+    let decodedText;
+    try {
+      decodedText = utf8Decoder.decode(bytes);
+    } catch {
+      state.editorErrorText =
+        `Local file '${file.name}' is not valid UTF-8 and cannot be safely edited in the text editor.`;
+      addLog(state.editorErrorText, 'error');
+      updateEditorControls();
+      return;
     }
-    els.editorContent.value = utf8Decoder.decode(bytes);
+
+    els.editorPathInput.value = candidatePath;
+    state.selectedPath = candidatePath;
+    els.editorContent.value = decodedText;
     state.editorErrorText = '';
     state.editorStatusText = `Loaded local file '${file.name}' (${bytes.length} B). Click Save File to write to microSD.`;
     addLog(`Loaded local file '${file.name}' (${bytes.length} B) into editor.`);
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editorErrorText = `Failed reading local file: ${err.message}`;
     addLog(state.editorErrorText, 'error');
   }
-  renderAll();
+  if (!isStaleSession(epoch)) {
+    renderAll();
+  }
 }
 
 async function handleSaveFile() {
@@ -1011,6 +1157,7 @@ async function handleSaveFile() {
     return;
   }
 
+  const epoch = state.sessionEpoch;
   state.editBusy = true;
   state.editorErrorText = '';
   state.editorStatusText = `Writing ${path} (${byteLen} B at ${bleClient.getChunkMaxBytes()} B/chunk)...`;
@@ -1018,14 +1165,26 @@ async function handleSaveFile() {
 
   try {
     const res = await bleClient.writeFile(path, content);
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editorStatusText = `Saved ${res.path} (${res.sizeBytes} B) atomically.`;
     addLog(`Saved ${res.path} (${res.sizeBytes} B).`, 'ok');
     await refreshDeviceState();
+    if (isStaleSession(epoch)) {
+      return;
+    }
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editorErrorText = `Save failed: ${err.message}`;
     state.editorStatusText = `Failed to save ${path}.`;
     addLog(`write_file(${path}) failed: ${err.message}`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editBusy = false;
     renderAll();
   }
@@ -1042,8 +1201,17 @@ async function handleDeleteFile() {
     return;
   }
 
+  const epoch = state.sessionEpoch;
   const confirmed = window.confirm(`Delete ${path} from the microSD card?`);
   if (!confirmed) {
+    return;
+  }
+  if (
+    isStaleSession(epoch) ||
+    !isBleEditMode() ||
+    !isSdHealthy() ||
+    isAnyEditOperationBusy()
+  ) {
     return;
   }
 
@@ -1054,14 +1222,26 @@ async function handleDeleteFile() {
 
   try {
     await bleClient.deleteFile(path);
+    if (isStaleSession(epoch)) {
+      return;
+    }
     els.editorContent.value = '';
     state.editorStatusText = `Deleted ${path}.`;
     addLog(`Deleted ${path}.`, 'warn');
     await refreshDeviceState();
+    if (isStaleSession(epoch)) {
+      return;
+    }
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editorErrorText = `Delete failed: ${err.message}`;
     addLog(`delete_file(${path}) failed: ${err.message}`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editBusy = false;
     renderAll();
   }
@@ -1076,29 +1256,39 @@ async function handleSaveConfig(event) {
   const configPayload = {
     deviceName: els.cfgDeviceName.value.trim() || 'ScriptKnife',
     volumeLabel: els.cfgVolumeLabel.value.trim() || 'TDONGLE',
-    keyDelayMs: Number.parseInt(els.cfgKeyDelay.value, 10) || 8,
-    shellDelayMs: Number.parseInt(els.cfgShellDelay.value, 10) || 600,
-    uacDelayMs: Number.parseInt(els.cfgUacDelay.value, 10) || 1500,
-    cmdReadyDelayMs: Number.parseInt(els.cfgCmdReadyDelay.value, 10) || 800,
-    lineDelayMs: Number.parseInt(els.cfgLineDelay.value, 10) || 0,
+    keyDelayMs: parseIntOr(els.cfgKeyDelay.value, 8),
+    shellDelayMs: parseIntOr(els.cfgShellDelay.value, 600),
+    uacDelayMs: parseIntOr(els.cfgUacDelay.value, 1500),
+    cmdReadyDelayMs: parseIntOr(els.cfgCmdReadyDelay.value, 800),
+    lineDelayMs: parseIntOr(els.cfgLineDelay.value, 30),
     requireConfirmTap: Boolean(els.cfgConfirmTap.checked),
   };
 
+  const epoch = state.sessionEpoch;
   state.editBusy = true;
   state.configStatusText = 'Saving /config.json...';
   renderAll();
 
   try {
     const res = await bleClient.setConfig(configPayload);
+    if (isStaleSession(epoch)) {
+      return;
+    }
     const saved = res?.config || configPayload;
     state.config = saved;
     populateConfigForm(saved);
     state.configStatusText = 'Saved /config.json successfully.';
     addLog('Saved dongle configuration (/config.json).', 'ok');
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.configStatusText = `Save failed: ${err.message}`;
     addLog(`set_config failed: ${err.message}`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.editBusy = false;
     renderAll();
   }
@@ -1110,12 +1300,16 @@ async function handleLargerFramesToggle() {
     return;
   }
 
+  const epoch = state.sessionEpoch;
   const wantLarger = Boolean(els.largerFramesToggle.checked);
   state.mtuChanging = true;
   renderAll();
 
   try {
     const res = await bleClient.configureNegotiatedChunkSize(state.status, wantLarger);
+    if (isStaleSession(epoch)) {
+      return;
+    }
     if (state.status) {
       state.status = {
         ...state.status,
@@ -1136,9 +1330,15 @@ async function handleLargerFramesToggle() {
       addLog('Switched back to 20 B baseline frame size.');
     }
   } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.largerFramesEnabled = false;
     addLog(`Frame size change failed (${err.message}); using 20 B baseline.`, 'error');
   } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
     state.mtuChanging = false;
     renderAll();
   }

@@ -1094,3 +1094,31 @@ test('Edit-mode BLE disconnect rejects in-flight writeFile, resets chunk size to
 
   await client.disconnect();
 });
+
+test('readFile rejects responses missing string contentBase64 with INVALID_RESPONSE', async () => {
+  let replyPayload = { path: '/scripts/test.txt', sizeBytes: 0 };
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      if (msg.cmd === 'read_file') {
+        await env.sendPeripheralJson({ id: msg.id, ok: true, data: replyPayload }, { msgId: 70 });
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+
+  await assert.rejects(
+    () => client.readFile('/scripts/test.txt'),
+    (err) => err instanceof Error && err.code === 'INVALID_RESPONSE',
+  );
+
+  replyPayload = { path: '/scripts/test.txt', sizeBytes: 4, contentBase64: 12345 };
+  await assert.rejects(
+    () => client.readFile('/scripts/test.txt'),
+    (err) => err instanceof Error && err.code === 'INVALID_RESPONSE',
+  );
+
+  await client.disconnect();
+});
