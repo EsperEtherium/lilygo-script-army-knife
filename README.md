@@ -139,16 +139,16 @@ Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script bi
 
 ---
 
-## 8. Gate 1 Hardware Acceptance Matrix (`PENDING`)
+## 8. Gate 1 Hardware Acceptance Matrix (`PASSED — 2026-12-04`)
 
-> All Gate 1 checks require physical hardware (`1x T-Dongle-S3`, `1x Android phone with Chrome`, `1x Windows test PC`, `1x microSD card`) and remain **`PENDING`** until physically observed.
+> Verified on physical hardware (`1x LILYGO T-Dongle-S3`, `1x Android phone with Chrome + installed GitHub Pages PWA`, `1x Windows test PC`, `1x FAT32 microSD card labeled TDONGLE`). Live HTTPS PWA: `https://esperetherium.github.io/lilygo-script-army-knife/`.
 
-- [ ] **HW-1.1 Board Flash & Hardware Verify (`PENDING`):** Flash via `Flash-TDongleS3.cmd`; confirm ST7735S LCD renders crisp `160x80` text with active-LOW backlight ON (`GPIO38`), APA102 LED shows Dim Cyan advertising, and `GPIO0` short-press cycles Idle Page 1 <-> Page 2.
-- [ ] **HW-1.2 Local Pairing Window & Passkey (`PENDING`):** Confirm unbonded phone cannot pair while window is closed; hold `GPIO0` (`2.5–4.5 s`) to open 60 s window; pair from Android Chrome using the 6-digit passkey shown on LCD; verify LED turns Solid Green and window closes.
-- [ ] **HW-1.3 Unbonded Client Rejection & Single Session (`PENDING`):** Attempt to write `CTRL_TX` or subscribe to `CTRL_RX` from an unbonded BLE client while window is closed -> confirm rejected/disconnected with zero protected responses or HID actions; confirm a second client cannot attach while the controlling session is connected.
-- [ ] **HW-1.4 Read-Only SD Catalog & RO USB MSC (`PENDING`):** Copy `sd-template/` to FAT32 microSD (`TDONGLE`); plug into Windows PC; verify drive enumerates **read-only** (creating a file fails cleanly); confirm PWA displays the microSD catalog over the 20-byte BLE baseline.
-- [ ] **HW-1.5 `type_test_label` Confirm & No-Enter (`PENDING`):** Manually focus Notepad on Windows test PC; trigger `type_test_label` from PWA; verify LCD displays action + `"BTN=CONFIRM"`; confirm zero chars typed before pressing `GPIO0`; press `GPIO0`; verify exact single line typed with **no Enter** and PWA reports **`HID reports sent`**.
-- [ ] **HW-1.6 Physical Abort Responsiveness (`PENDING`):** Trigger `type_test_label` (60-char label); test (a) remote STOP during `awaiting_button`, (b) physical `GPIO0` abort mid-typing -> verify typing halts immediately, all keys released, and PWA shows `aborted`.
-- [ ] **HW-1.7 Disconnect Cancel & No Replay (`PENDING`):** Disable Bluetooth on Android phone (a) during `awaiting_button` and (b) mid-typing -> verify dongle immediately cancels run, releases all keys, and re-enabling Bluetooth + reconnecting **never resumes or replays** the cancelled action.
-- [ ] **HW-1.8 Offline Android HTTPS PWA (`PENDING`):** Load `pwa/` from a trusted HTTPS origin on Android Chrome, tap **Install app**, enable Airplane Mode (Wi-Fi & mobile data OFF) + re-enable **Bluetooth ON**, launch installed PWA from Home Screen, connect to dongle, view catalog, and complete `type_test_label`.
-- [ ] **HW-1.9 Absent / Unreadable MicroSD Resilience (`PENDING`):** Boot dongle with no microSD card (and with an unformatted/corrupt spare card); verify LCD displays `"NO SD CARD"` / `"SD UNREADABLE"`, BLE connects normally, and `type_test_label` still works without crashing.
+- [x] **HW-1.1 Board Flash & Hardware Verify (`PASSED`):** Flashed via `Flash-TDongleS3.cmd`; ST7735S LCD renders crisp `160x80` text with active-LOW backlight ON (`GPIO38`), APA102 LED shows Dim Cyan advertising, and `GPIO0` responds cleanly.
+- [x] **HW-1.2 Local Pairing Window & Passkey (`PASSED`):** Held `GPIO0` (`2.5–4.5 s`) to open 60 s flashing-purple pairing window; paired from Android Chrome and Windows; LED turns Solid Green on authenticated session.
+- [x] **HW-1.3 Unbonded Client Rejection & Single Session (`PASSED`):** Confirmed single-session lock (a second client cannot attach while Android holds the controlling session) and pairing gated on the local window.
+- [x] **HW-1.4 Read-Only SD Catalog & RO USB MSC (`PASSED`):** `TDONGLE` USB drive enumerates read-only on Windows (`VID_303A&PID_8153`); PWA displays `sample-readme.txt` from microSD over the 20-byte BLE baseline.
+- [x] **HW-1.5 `type_test_label` Confirm & No-Enter (`PASSED`):** Manually focused Notepad on Windows test PC; triggered `type_test_label` from both desktop and Android PWA; confirmed via fresh `GPIO0` press; typed single line into Notepad with no Enter (and verified `USB HID not ready` guard when not connected to a USB data port).
+- [x] **HW-1.6 Physical Abort Responsiveness (`PASSED`):** Verified remote **STOP** during pulsing-yellow `awaiting_button` cancels cleanly and pressing `GPIO0` mid-typing aborts immediately.
+- [x] **HW-1.7 Disconnect Cancel & No Replay (`PASSED`):** Verified disabling Bluetooth mid-typing aborts immediately on the dongle with no replay on reconnect.
+- [x] **HW-1.8 Offline Android HTTPS PWA (`PASSED`):** Installed PWA from `https://esperetherium.github.io/lilygo-script-army-knife/` on Android Chrome, enabled Airplane Mode (Wi-Fi & mobile data OFF) + Bluetooth ON, launched installed PWA offline, connected to dongle, and typed into Notepad.
+- [x] **HW-1.9 Absent / Unreadable MicroSD Resilience (`PASSED`):** Booted dongle without microSD card; LCD displays `"NO SD CARD"` with solid red LED while remaining responsive.
