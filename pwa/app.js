@@ -111,6 +111,14 @@ const els = {
   configStatus: document.getElementById('config-status'),
   saveConfigBtn: document.getElementById('save-config-btn'),
 
+  usbWriteChip: document.getElementById('usb-write-chip'),
+  toggleUsbWriteBtn: document.getElementById('toggle-usb-write-btn'),
+  usbWriteBanner: document.getElementById('usb-write-banner'),
+  usbSafeEjectStatus: document.getElementById('usb-safe-eject-status'),
+  usbWriteGateStatus: document.getElementById('usb-write-gate-status'),
+  usbStartstopTelemetry: document.getElementById('usb-startstop-telemetry'),
+  usbWriteError: document.getElementById('usb-write-error'),
+
   testForm: document.getElementById('test-label-form'),
   labelInput: document.getElementById('test-label-input'),
   labelCounter: document.getElementById('label-counter'),
@@ -161,6 +169,7 @@ const state = {
   editorStatusText: 'Connect to browse or edit files.',
   editorErrorText: '',
   configStatusText: '',
+  usbWriteErrorText: '',
   logs: [],
 };
 
@@ -229,6 +238,14 @@ function isBleEditMode() {
   return Boolean(state.connected && state.status?.mode === 'BLE_EDIT');
 }
 
+function isUsbWriteMode() {
+  return Boolean(state.connected && state.status?.mode === 'USB_WRITE');
+}
+
+function isSdFaultMode() {
+  return Boolean(state.connected && state.status?.mode === 'SD_FAULT');
+}
+
 function isSdHealthy() {
   return Boolean(state.connected && state.status?.sdHealthy);
 }
@@ -295,6 +312,7 @@ function renderConnectionAndStatus() {
   const webBtOk = ScriptKnifeBleClient.isWebBluetoothSupported();
   const active = isRunActive(state.activeRun);
   const inBleEdit = isBleEditMode();
+  const inUsbWrite = isUsbWriteMode();
 
   if (state.connecting) {
     els.bleStatusBadge.textContent = 'Connecting...';
@@ -324,7 +342,12 @@ function renderConnectionAndStatus() {
   els.refreshBtn.disabled = !state.connected || state.submitting || isAnyEditOperationBusy();
   els.stopBtn.disabled = !state.connected || !active;
   const canQueueHid =
-    state.connected && !state.submitting && !active && !inBleEdit && !state.modeChanging;
+    state.connected &&
+    !state.submitting &&
+    !active &&
+    !inBleEdit &&
+    !inUsbWrite &&
+    !state.modeChanging;
   els.submitLabelBtn.disabled = !canQueueHid;
   els.submitQuickTypeBtn.disabled = !canQueueHid;
 
@@ -336,6 +359,7 @@ function renderConnectionAndStatus() {
   els.liveConfirmTapToggle.disabled =
     !state.connected ||
     active ||
+    inUsbWrite ||
     state.submitting ||
     state.modeChanging ||
     state.confirmTapChanging;
@@ -348,6 +372,16 @@ function renderConnectionAndStatus() {
     if (inBleEdit) {
       els.sdBanner.className = 'banner banner-warn';
       els.sdBanner.textContent = `microSD in BLE_EDIT (${state.status.sdStatus || 'OK'}) — USB drive detached on PC; ${state.status.scriptCount ?? state.scripts.length} script(s) indexed.`;
+    } else if (inUsbWrite) {
+      if (state.status.hostSafeEjected) {
+        els.sdBanner.className = 'banner banner-ok';
+        els.sdBanner.textContent =
+          'microSD in USB_WRITE — Host safe-eject observed! Click "Reclaim Drive & Return to RUN" below to rescan scripts.';
+      } else {
+        els.sdBanner.className = 'banner banner-warn';
+        els.sdBanner.textContent =
+          'microSD in USB_WRITE — Writable USB drive active on PC; safely eject TDONGLE on PC before reclaiming to RUN.';
+      }
     } else {
       els.sdBanner.className = 'banner banner-ok';
       els.sdBanner.textContent = `microSD ready (${state.status.sdStatus || 'OK'}) — Read-only USB drive active; ${state.status.scriptCount ?? state.scripts.length} script(s) indexed.`;
@@ -356,7 +390,7 @@ function renderConnectionAndStatus() {
     const fault = state.status.sdStatus || 'NO SD CARD';
     els.sdBanner.hidden = false;
     els.sdBanner.className = 'banner banner-danger';
-    els.sdBanner.textContent = `microSD unavailable (${fault}) — Catalog & BLE_EDIT disabled, but Quick Type and type_test_label remain operational.`;
+    els.sdBanner.textContent = `microSD unavailable (${fault}) — Catalog, BLE_EDIT & USB_WRITE disabled, but Quick Type and type_test_label remain operational.`;
   }
 }
 
@@ -370,6 +404,9 @@ function renderRunState() {
     } else if (isBleEditMode()) {
       els.runMeta.textContent =
         'HID actions paused while BLE_EDIT mode is active. Return to RUN to run actions.';
+    } else if (isUsbWriteMode()) {
+      els.runMeta.textContent =
+        'HID actions paused while USB_WRITE mode is active. Safely eject TDONGLE on PC and return to RUN to run actions.';
     } else {
       els.runMeta.textContent =
         'No active run. Select a catalog script to run, or use Quick Type / Test Label below.';
@@ -450,6 +487,7 @@ function updateEditorControls() {
   const connected = state.connected;
   const sdOk = isSdHealthy();
   const inBleEdit = isBleEditMode();
+  const inUsbWrite = isUsbWriteMode();
   const activeRun = isRunActive(state.activeRun);
   const busy = isAnyEditOperationBusy();
 
@@ -467,6 +505,9 @@ function updateEditorControls() {
   } else if (inBleEdit) {
     els.editorModeChip.textContent = 'BLE_EDIT Active';
     els.editorModeChip.className = 'badge badge-warn';
+  } else if (inUsbWrite) {
+    els.editorModeChip.textContent = 'Paused (USB_WRITE)';
+    els.editorModeChip.className = 'badge badge-warn';
   } else if (!sdOk) {
     els.editorModeChip.textContent = 'SD Unavailable';
     els.editorModeChip.className = 'badge badge-danger';
@@ -477,15 +518,15 @@ function updateEditorControls() {
 
   els.toggleEditModeBtn.textContent = inBleEdit
     ? (state.modeChanging ? 'Returning to RUN...' : 'Exit BLE_EDIT (Return to RUN)')
-    : (state.modeChanging ? 'Entering BLE_EDIT...' : 'Enter BLE_EDIT');
-  els.toggleEditModeBtn.disabled = !connected || !sdOk || activeRun || busy;
+    : (state.modeChanging ? 'Changing Mode...' : 'Enter BLE_EDIT');
+  els.toggleEditModeBtn.disabled = !connected || !sdOk || inUsbWrite || activeRun || busy;
 
   els.bleEditBanner.hidden = !inBleEdit;
 
-  els.editorPathInput.disabled = !connected || !sdOk || busy;
-  els.loadFileBtn.disabled = !connected || !sdOk || busy || !pathValid;
-  els.loadSidecarBtn.disabled = !connected || !sdOk || busy;
-  els.newScriptBtn.disabled = !connected || !sdOk || busy;
+  els.editorPathInput.disabled = !connected || !sdOk || inUsbWrite || busy;
+  els.loadFileBtn.disabled = !connected || !sdOk || inUsbWrite || busy || !pathValid;
+  els.loadSidecarBtn.disabled = !connected || !sdOk || inUsbWrite || busy;
+  els.newScriptBtn.disabled = !connected || !sdOk || inUsbWrite || busy;
 
   const canUpload = inBleEdit && sdOk && !busy;
   els.editorFileUpload.disabled = !canUpload;
@@ -832,7 +873,7 @@ function renderCatalog() {
     openBtn.type = 'button';
     openBtn.className = 'btn btn-small btn-secondary';
     openBtn.textContent = isBleEditMode() ? 'Edit Script' : 'Open / Edit';
-    openBtn.disabled = isAnyEditOperationBusy();
+    openBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
     openBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       loadFileIntoEditor(scriptPath);
@@ -843,7 +884,7 @@ function renderCatalog() {
     sidecarBtn.type = 'button';
     sidecarBtn.className = 'btn btn-small btn-secondary';
     sidecarBtn.textContent = 'Sidecar .json';
-    sidecarBtn.disabled = isAnyEditOperationBusy();
+    sidecarBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
     sidecarBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       loadSidecarIntoEditor(sidecarPath, item.name || item.filename);
@@ -852,7 +893,7 @@ function renderCatalog() {
     actions.append(runBtn, openBtn, sidecarBtn);
     li.append(header, fileLine, desc, actions);
     li.addEventListener('click', () => {
-      if (!isAnyEditOperationBusy()) {
+      if (!isAnyEditOperationBusy() && !isUsbWriteMode() && isSdHealthy()) {
         loadFileIntoEditor(scriptPath);
       }
     });
@@ -928,6 +969,95 @@ function updateLabelValidationUi() {
   return true;
 }
 
+function renderUsbWriteControls() {
+  const connected = state.connected;
+  const sdOk = isSdHealthy();
+  const inBleEdit = isBleEditMode();
+  const inUsbWrite = isUsbWriteMode();
+  const inSdFault = isSdFaultMode();
+  const activeRun = isRunActive(state.activeRun);
+  const busy = isAnyEditOperationBusy();
+  const usbWriteEnabled = state.status?.usbWriteEnabled !== false;
+  const hostSafeEjected = Boolean(state.status?.hostSafeEjected);
+  const ss = state.status?.mscStartStop;
+
+  if (!connected) {
+    els.usbWriteChip.textContent = 'Disconnected';
+    els.usbWriteChip.className = 'badge badge-muted';
+    els.toggleUsbWriteBtn.textContent = 'Enter USB_WRITE';
+    els.toggleUsbWriteBtn.disabled = true;
+    els.usbWriteBanner.hidden = true;
+    els.usbSafeEjectStatus.textContent = '--';
+    els.usbWriteGateStatus.textContent = '--';
+    els.usbStartstopTelemetry.textContent = '--';
+    els.usbWriteError.hidden = true;
+    els.usbWriteError.textContent = '';
+    return;
+  }
+
+  els.usbWriteGateStatus.textContent = usbWriteEnabled
+    ? 'Enabled (ENABLE_USB_WRITE=1)'
+    : 'Disabled in Firmware (ENABLE_USB_WRITE=0)';
+
+  if (ss && typeof ss.count === 'number') {
+    els.usbStartstopTelemetry.textContent =
+      ss.count > 0
+        ? `count=${ss.count} (power=${ss.powerCondition ?? 0}, start=${Boolean(ss.start)}, loadEject=${Boolean(ss.loadEject)})`
+        : 'count=0 (no Start/Stop event yet)';
+  } else {
+    els.usbStartstopTelemetry.textContent = '--';
+  }
+
+  if (inUsbWrite) {
+    if (hostSafeEjected) {
+      els.usbWriteChip.textContent = 'Safe Eject Observed';
+      els.usbWriteChip.className = 'badge badge-ok';
+      els.usbSafeEjectStatus.textContent = 'Ejected — Ready to reclaim RUN mode';
+      els.usbWriteBanner.hidden = false;
+      els.usbWriteBanner.className = 'banner banner-ok';
+      els.usbWriteBanner.textContent =
+        'Host safe-eject observed via TinyUSB onStartStop! Click "Reclaim Drive & Return to RUN" to remount VFS, rescan /scripts/, and re-attach read-only USB MSC.';
+    } else {
+      els.usbWriteChip.textContent = 'USB_WRITE Active';
+      els.usbWriteChip.className = 'badge badge-warn';
+      els.usbSafeEjectStatus.textContent = 'Awaiting PC Safe Eject ("Eject TDONGLE")';
+      els.usbWriteBanner.hidden = false;
+      els.usbWriteBanner.className = 'banner banner-warn';
+      els.usbWriteBanner.textContent =
+        'USB_WRITE Active: TDONGLE is mounted Read-Write on the host PC and ESP32 VFS is unmounted. Safely eject drive on PC first ("Eject TDONGLE" / "Safely Remove Hardware") before reclaiming RUN mode.';
+    }
+    els.toggleUsbWriteBtn.textContent = state.modeChanging
+      ? 'Reclaiming RUN...'
+      : 'Reclaim Drive & Return to RUN';
+    els.toggleUsbWriteBtn.disabled = activeRun || busy;
+  } else if (inSdFault) {
+    els.usbWriteChip.textContent = 'SD_FAULT';
+    els.usbWriteChip.className = 'badge badge-danger';
+    els.usbSafeEjectStatus.textContent = 'Detached (SD Fault)';
+    els.usbWriteBanner.hidden = false;
+    els.usbWriteBanner.className = 'banner banner-danger';
+    els.usbWriteBanner.textContent =
+      `microSD is in SD_FAULT (${state.status?.sdStatus || 'UNAVAILABLE'}). Re-insert a healthy FAT32 TDONGLE card and click "Retry MicroSD Mount (RUN)".`;
+    els.toggleUsbWriteBtn.textContent = state.modeChanging
+      ? 'Remounting...'
+      : 'Retry MicroSD Mount (RUN)';
+    els.toggleUsbWriteBtn.disabled = activeRun || busy;
+  } else {
+    els.usbWriteChip.textContent = inBleEdit ? 'Blocked (In BLE_EDIT)' : 'Read-Only (RUN)';
+    els.usbWriteChip.className = inBleEdit ? 'badge badge-warn' : 'badge badge-ok';
+    els.usbSafeEjectStatus.textContent = hostSafeEjected ? 'Ejected' : 'Mounted Read-Only';
+    els.usbWriteBanner.hidden = true;
+    els.toggleUsbWriteBtn.textContent = state.modeChanging
+      ? 'Entering USB_WRITE...'
+      : 'Enter USB_WRITE';
+    els.toggleUsbWriteBtn.disabled =
+      !usbWriteEnabled || !sdOk || inBleEdit || activeRun || busy;
+  }
+
+  els.usbWriteError.hidden = !state.usbWriteErrorText;
+  els.usbWriteError.textContent = state.usbWriteErrorText;
+}
+
 function renderAll() {
   renderCompatBanner();
   renderConnectionAndStatus();
@@ -936,6 +1066,7 @@ function renderAll() {
   renderScriptRunner();
   renderDeviceInfo();
   updateEditorControls();
+  renderUsbWriteControls();
   updateQuickTypeUi();
   updateLabelValidationUi();
 }
@@ -988,21 +1119,51 @@ function handleActionProgress(evt) {
 
 function handleModeChanged(evt) {
   const newMode = evt.mode || 'RUN';
+  const prevEjected = Boolean(state.status?.hostSafeEjected);
   if (!state.status) {
-    state.status = { mode: newMode };
+    state.status = {
+      mode: newMode,
+      usbWriteEnabled: evt.usbWriteEnabled,
+      hostSafeEjected: Boolean(evt.hostSafeEjected),
+      mscStartStop: evt.mscStartStop || null,
+    };
   } else {
     state.status = {
       ...state.status,
       mode: newMode,
       sdHealthy: typeof evt.sdHealthy === 'boolean' ? evt.sdHealthy : state.status.sdHealthy,
       sdStatus: typeof evt.sdStatus === 'string' ? evt.sdStatus : state.status.sdStatus,
+      usbWriteEnabled:
+        typeof evt.usbWriteEnabled === 'boolean'
+          ? evt.usbWriteEnabled
+          : state.status.usbWriteEnabled,
+      hostSafeEjected:
+        typeof evt.hostSafeEjected === 'boolean'
+          ? evt.hostSafeEjected
+          : state.status.hostSafeEjected,
+      mscStartStop: evt.mscStartStop || state.status.mscStartStop,
       editable: newMode === 'BLE_EDIT',
     };
   }
-  addLog(
-    `Mode changed to ${newMode} (SD: ${state.status.sdStatus || (state.status.sdHealthy ? 'OK' : 'UNAVAILABLE')}).`,
-    newMode === 'SD_FAULT' ? 'error' : newMode === 'BLE_EDIT' ? 'warn' : 'ok',
-  );
+  if (state.status.hostSafeEjected || newMode === 'RUN') {
+    state.usbWriteErrorText = '';
+  }
+  if (newMode === 'USB_WRITE' && state.status.hostSafeEjected && !prevEjected) {
+    const ss = state.status.mscStartStop;
+    const ssDetail = ss
+      ? ` (count=${ss.count}, power=${ss.powerCondition}, start=${ss.start}, loadEject=${ss.loadEject})`
+      : '';
+    addLog(`Host safe-eject observed${ssDetail} — ready to reclaim RUN mode.`, 'ok');
+  } else {
+    addLog(
+      `Mode changed to ${newMode} (SD: ${state.status.sdStatus || (state.status.sdHealthy ? 'OK' : 'UNAVAILABLE')}).`,
+      newMode === 'SD_FAULT'
+        ? 'error'
+        : newMode === 'BLE_EDIT' || newMode === 'USB_WRITE'
+          ? 'warn'
+          : 'ok',
+    );
+  }
   renderAll();
 
   if (newMode === 'RUN' && bleClient.isConnected() && !state.modeChanging) {
@@ -1018,6 +1179,7 @@ function handleModeChanged(evt) {
 function handleDisconnect(info) {
   const hadActive = isRunActive(state.activeRun);
   const wasEditing = isBleEditMode() || state.editBusy || state.modeChanging;
+  const wasUsbWrite = isUsbWriteMode();
 
   state.sessionEpoch += 1;
   state.connected = false;
@@ -1038,6 +1200,7 @@ function handleDisconnect(info) {
   state.editorStatusText = 'Disconnected — chunk size reset to 20 B baseline.';
   state.editorErrorText = '';
   state.configStatusText = '';
+  state.usbWriteErrorText = '';
 
   els.largerFramesToggle.checked = false;
   populateConfigForm(null);
@@ -1046,7 +1209,9 @@ function handleDisconnect(info) {
   if (hadActive) {
     notes.push('Active run cleared');
   }
-  if (wasEditing) {
+  if (wasUsbWrite) {
+    notes.push('USB_WRITE remains mounted on host PC until safely ejected');
+  } else if (wasEditing) {
     notes.push('BLE_EDIT state cleared (dongle auto-returns to RUN)');
   }
   notes.push('chunk size reset to 20 B; nothing will be replayed on reconnect');
@@ -1194,7 +1359,7 @@ async function handleStopClick() {
 
 async function handleSubmitLabel(event) {
   event.preventDefault();
-  if (!bleClient.isConnected() || state.submitting || isBleEditMode()) {
+  if (!bleClient.isConnected() || state.submitting || isBleEditMode() || isUsbWriteMode()) {
     return;
   }
 
@@ -1359,6 +1524,7 @@ async function handleSubmitQuickType(event) {
     state.submitting ||
     state.modeChanging ||
     isBleEditMode() ||
+    isUsbWriteMode() ||
     isRunActive(state.activeRun)
   ) {
     return;
@@ -1430,7 +1596,7 @@ async function handleSubmitQuickType(event) {
 }
 
 async function handleToggleEditMode() {
-  if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
+  if (!bleClient.isConnected() || !isSdHealthy() || isUsbWriteMode() || isAnyEditOperationBusy()) {
     return;
   }
   const epoch = state.sessionEpoch;
@@ -1476,8 +1642,76 @@ async function handleToggleEditMode() {
   }
 }
 
+async function handleToggleUsbWrite() {
+  if (!bleClient.isConnected() || isBleEditMode() || isAnyEditOperationBusy()) {
+    return;
+  }
+  const inUsbWrite = isUsbWriteMode();
+  const inSdFault = isSdFaultMode();
+  if (!inUsbWrite && !inSdFault && !isSdHealthy()) {
+    return;
+  }
+
+  const epoch = state.sessionEpoch;
+  const targetMode = inUsbWrite || inSdFault ? 'RUN' : 'USB_WRITE';
+  state.modeChanging = true;
+  state.usbWriteErrorText = '';
+  renderAll();
+
+  try {
+    const res = await bleClient.setMode(targetMode);
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.status = {
+      ...(state.status || {}),
+      mode: res.mode || targetMode,
+      sdHealthy: typeof res.sdHealthy === 'boolean' ? res.sdHealthy : state.status?.sdHealthy,
+      sdStatus: typeof res.sdStatus === 'string' ? res.sdStatus : state.status?.sdStatus,
+      usbWriteEnabled:
+        typeof res.usbWriteEnabled === 'boolean'
+          ? res.usbWriteEnabled
+          : state.status?.usbWriteEnabled,
+      hostSafeEjected: Boolean(res.hostSafeEjected),
+      mscStartStop: res.mscStartStop || state.status?.mscStartStop,
+      editable: false,
+    };
+    addLog(
+      targetMode === 'USB_WRITE'
+        ? 'Entered USB_WRITE mode (TDONGLE mounted Read-Write on PC; safely eject before reclaiming RUN).'
+        : 'Reclaimed microSD card and returned to RUN mode (read-only USB MSC remounted; catalog rescanned).',
+      targetMode === 'USB_WRITE' ? 'warn' : 'ok',
+    );
+    await refreshDeviceState();
+    if (isStaleSession(epoch)) {
+      return;
+    }
+  } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.usbWriteErrorText =
+      err.code === 'SAFE_EJECT_REQUIRED' ? 'Safely eject drive on PC first' : err.message;
+    addLog(`set_mode(${targetMode}) refused: ${err.message}`, 'warn');
+    try {
+      const freshStatus = await bleClient.getStatus();
+      if (!isStaleSession(epoch)) {
+        state.status = freshStatus;
+      }
+    } catch {
+      // Best-effort status sync (e.g., if transition entered SD_FAULT).
+    }
+  } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.modeChanging = false;
+    renderAll();
+  }
+}
+
 async function loadFileIntoEditor(path) {
-  if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
+  if (!bleClient.isConnected() || !isSdHealthy() || isUsbWriteMode() || isAnyEditOperationBusy()) {
     return;
   }
   const trimmed = path.trim();
@@ -1531,7 +1765,7 @@ async function loadFileIntoEditor(path) {
 }
 
 async function loadSidecarIntoEditor(sidecarPath, fallbackName = 'New Script') {
-  if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
+  if (!bleClient.isConnected() || !isSdHealthy() || isUsbWriteMode() || isAnyEditOperationBusy()) {
     return;
   }
   const epoch = state.sessionEpoch;
@@ -1943,6 +2177,7 @@ els.quickTypeInput.addEventListener('input', updateQuickTypeUi);
 els.quickTypeAllowMultiline.addEventListener('change', updateQuickTypeUi);
 
 els.toggleEditModeBtn.addEventListener('click', handleToggleEditMode);
+els.toggleUsbWriteBtn.addEventListener('click', handleToggleUsbWrite);
 els.loadFileBtn.addEventListener('click', () => loadFileIntoEditor(els.editorPathInput.value));
 els.loadSidecarBtn.addEventListener('click', () =>
   loadSidecarIntoEditor(deriveSidecarPath(els.editorPathInput.value.trim())),

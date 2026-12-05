@@ -164,8 +164,9 @@ class ProjectArtifactsTest(unittest.TestCase):
         self.assertIn("Approval keystroke sent", combined)
         self.assertIn("HID reports sent", combined)
         self.assertIn("cannot identify the UAC", combined)
-        self.assertIn("Milestone 3", html)
-        self.assertRegex(sw_js, r"scriptknife-pwa-m3-v\d+")
+        self.assertIn("Safely eject drive on PC first", combined)
+        self.assertRegex(html, r"Milestone [34]")
+        self.assertRegex(sw_js, r"scriptknife-pwa-m4-v\d+")
 
         # Ensure zero innerHTML usage in app.js
         self.assertNotIn("innerHTML", app_js)
@@ -401,6 +402,20 @@ class ProjectArtifactsTest(unittest.TestCase):
             )
         self.assertRegex(readme, r"HW-3\.2.*PENDING", "HW-3.2 must remain PENDING until observed on Linux")
         self.assertIn("executionpolicy", readme_lower)
+        self.assertIn("Gate 4 Hardware Acceptance Matrix", readme)
+        for idx in range(1, 4):
+            self.assertRegex(
+                readme,
+                rf"HW-4\.{idx}.*(PENDING|PASSED)",
+                f"Expected HW-4.{idx} status in README.md",
+            )
+
+        spike_doc = REPO_ROOT / "docs" / "superpowers" / "specs" / "usb-write-hardware-spike.md"
+        self.assertTrue(spike_doc.is_file(), "Missing docs/superpowers/specs/usb-write-hardware-spike.md")
+        spike_text = spike_doc.read_text(encoding="utf-8")
+        self.assertIn("sdmmc_read_sectors", spike_text)
+        self.assertIn("sdmmc_write_sectors", spike_text)
+        self.assertIn("onStartStop", spike_text)
 
     def test_milestone3b_state_changing_scripts_preview_and_safety(self) -> None:
         scripts_dir = SD_TEMPLATE_DIR / "scripts"

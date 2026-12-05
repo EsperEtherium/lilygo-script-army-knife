@@ -89,6 +89,13 @@ StageKind classifyStage(const std::string& stageLabel) {
 }
 
 uint16_t statusHighlightColor(const std::string& lastStatus) {
+  if (containsIgnoreCase(lastStatus, "safely eject") ||
+      containsIgnoreCase(lastStatus, "eject on pc")) {
+    return TFT_YELLOW;
+  }
+  if (containsIgnoreCase(lastStatus, "ready to reclaim")) {
+    return TFT_GREEN;
+  }
   const StageKind kind = classifyStage(lastStatus);
   switch (kind) {
     case StageKind::Completed:
@@ -202,10 +209,28 @@ void DisplayUi::showStatus(DeviceMode mode,
     tft_.drawString(truncateCols("SD:" + faultLabel, kMaxColsFont1).c_str(), 4, 33);
   }
 
-  // Line 3: Last action / status message
+  // Line 3: Last action / status message (supports clean 2-line wrap up to 52 chars)
   const std::string statusLine = lastStatus.empty() ? "Ready" : lastStatus;
   tft_.setTextColor(statusHighlightColor(statusLine), TFT_BLACK);
-  tft_.drawString(truncateCols(statusLine, kMaxColsFont1).c_str(), 4, 48);
+  if (statusLine.size() <= kMaxColsFont1) {
+    tft_.drawString(statusLine.c_str(), 4, 48);
+  } else {
+    size_t splitPos = statusLine.rfind(' ', kMaxColsFont1);
+    if (splitPos == std::string::npos || splitPos == 0U) {
+      splitPos = kMaxColsFont1;
+    }
+    const std::string line1 = statusLine.substr(0, splitPos);
+    size_t line2Start = splitPos;
+    while (line2Start < statusLine.size() && statusLine[line2Start] == ' ') {
+      ++line2Start;
+    }
+    const std::string line2 =
+        truncateCols(statusLine.substr(line2Start), kMaxColsFont1);
+    tft_.drawString(line1.c_str(), 4, 45);
+    if (!line2.empty()) {
+      tft_.drawString(line2.c_str(), 4, 54);
+    }
+  }
 
   // Bottom hint bar
   tft_.drawFastHLine(0, 64, kScreenWidth, TFT_DARKGREY);

@@ -33,6 +33,10 @@
 #error "LILYGO T-Dongle-S3 TinyUSB requires ARDUINO_USB_CDC_ON_BOOT=0"
 #endif
 
+#ifndef ENABLE_USB_WRITE
+#define ENABLE_USB_WRITE 0
+#endif
+
 namespace {
 
 constexpr uint32_t kTerminalOverlayDurationMs = 2500;
@@ -95,6 +99,7 @@ BleService gBleService;
 std::string gBleDeviceName = "ScriptKnife";
 std::string gLastStatusText = "Ready";
 uint32_t gAwaitingButtonStartedMs = 0;
+bool gReportedSafeEject = false;
 
 bool gHasTerminalOverlay = false;
 uint32_t gTerminalOverlayUntilMs = 0;
@@ -150,12 +155,24 @@ std::string serializeActionProgressJson(const ActionEvent& evt) {
   return out;
 }
 
+void populateMscTelemetryFields(JsonObject obj) {
+  obj["usbWriteEnabled"] = (ENABLE_USB_WRITE != 0);
+  obj["hostSafeEjected"] = gModeController.hostSafeEjected();
+  const MscStartStopSnapshot snap = gStorageManager.startStopSnapshot();
+  JsonObject ss = obj["mscStartStop"].to<JsonObject>();
+  ss["count"] = snap.count;
+  ss["powerCondition"] = snap.lastPowerCondition;
+  ss["start"] = snap.lastStart;
+  ss["loadEject"] = snap.lastLoadEject;
+}
+
 std::string serializeModeChangedJson() {
   JsonDocument doc;
   doc["event"] = "mode_changed";
   doc["mode"] = deviceModeToString(gModeController.currentState());
   doc["sdHealthy"] = gStorageManager.sdHealthy();
   doc["sdStatus"] = gStorageManager.sdStatusText();
+  populateMscTelemetryFields(doc.as<JsonObject>());
   std::string out;
   serializeJson(doc, out);
   return out;
@@ -187,6 +204,7 @@ std::string handleGetStatus(uint32_t cmdId) {
   data["editable"] = (mode == DeviceMode::BleEdit);
   data["requireConfirmTap"] = gStorageManager.config().requireConfirmTap;
   data["scriptCount"] = gStorageManager.catalog().size();
+  populateMscTelemetryFields(data);
 
   if (gDispatcher && gDispatcher->hasActiveRun()) {
     const ActionEvent st = gDispatcher->currentStatus();
@@ -244,37 +262,19 @@ std::string handleSetMode(uint32_t cmdId, JsonObjectConst reqObj) {
 
   const std::string requestedMode = modeVar.as<std::string>();
   if (requestedMode == "USB_WRITE") {
+#if !ENABLE_USB_WRITE
     return makeErrorResponseJson(
-        cmdId, "MODE_UNSUPPORTED", "USB_WRITE is not supported in Milestone 2");
-  }
-  if (requestedMode != "RUN" && requestedMode != "BLE_EDIT") {
+        cmdId, "MODE_UNSUPPORTED", "USB_WRITE is disabled in this firmware build");
+#endif
+  } else if (requestedMode != "RUN" && requestedMode != "BLE_EDIT") {
     return makeErrorResponseJson(
-        cmdId, "INVALID_PARAMS", "Unsupported mode; expected 'RUN' or 'BLE_EDIT'");
+        cmdId, "INVALID_PARAMS", "Unsupported mode; expected 'RUN', 'BLE_EDIT', or 'USB_WRITE'");
   }
 
   const DeviceMode curState = gModeController.currentState();
   if (curState == DeviceMode::Transitioning) {
     return makeErrorResponseJson(
         cmdId, "BUSY_TRANSITION", "Mode transition already in progress");
-  }
-  if (curState == DeviceMode::SdFault || !gStorageManager.sdHealthy()) {
-    return makeErrorResponseJson(
-        cmdId, "SD_UNAVAILABLE", "microSD unavailable (" + gStorageManager.sdStatusText() + ")");
-  }
-
-  const DeviceMode target =
-      (requestedMode == "BLE_EDIT") ? DeviceMode::BleEdit : DeviceMode::Run;
-  if (curState == target) {
-    JsonDocument doc;
-    doc["id"] = cmdId;
-    doc["ok"] = true;
-    JsonObject data = doc["data"].to<JsonObject>();
-    data["mode"] = deviceModeToString(curState);
-    data["sdHealthy"] = gStorageManager.sdHealthy();
-    data["sdStatus"] = gStorageManager.sdStatusText();
-    std::string out;
-    serializeJson(doc, out);
-    return out;
   }
 
   const bool isRunActive = (gDispatcher && gDispatcher->hasActiveRun());
@@ -283,10 +283,59 @@ std::string handleSetMode(uint32_t cmdId, JsonObjectConst reqObj) {
         cmdId, "BUSY", "Cannot change mode while an action is active");
   }
 
+  DeviceMode target = DeviceMode::Run;
+  if (requestedMode == "BLE_EDIT") {
+    target = DeviceMode::BleEdit;
+  } else if (requestedMode == "USB_WRITE") {
+    target = DeviceMode::UsbWrite;
+  }
+
+  if (curState == target) {
+    JsonDocument doc;
+    doc["id"] = cmdId;
+    doc["ok"] = true;
+    JsonObject data = doc["data"].to<JsonObject>();
+    data["mode"] = deviceModeToString(curState);
+    data["sdHealthy"] = gStorageManager.sdHealthy();
+    data["sdStatus"] = gStorageManager.sdStatusText();
+    populateMscTelemetryFields(data);
+    std::string out;
+    serializeJson(doc, out);
+    return out;
+  }
+
+  if ((curState == DeviceMode::SdFault || !gStorageManager.sdHealthy()) &&
+      target != DeviceMode::Run) {
+    return makeErrorResponseJson(
+        cmdId, "SD_UNAVAILABLE", "microSD unavailable (" + gStorageManager.sdStatusText() + ")");
+  }
+
+  if ((curState == DeviceMode::BleEdit && target == DeviceMode::UsbWrite) ||
+      (curState == DeviceMode::UsbWrite && target == DeviceMode::BleEdit)) {
+    return makeErrorResponseJson(
+        cmdId, "WRONG_MODE", "Return to RUN mode before switching between BLE_EDIT and USB_WRITE");
+  }
+
   std::string err;
-  const bool ok = (target == DeviceMode::BleEdit)
-                      ? gStorageManager.enterBleEdit(gModeController, isRunActive, err)
-                      : gStorageManager.exitBleEditToRun(gModeController, isRunActive, err);
+  bool ok = false;
+  if (curState == DeviceMode::SdFault && target == DeviceMode::Run) {
+    ok = gStorageManager.recoverSdFaultToRun(gModeController, isRunActive, err);
+  } else if (target == DeviceMode::BleEdit) {
+    ok = gStorageManager.enterBleEdit(gModeController, isRunActive, err);
+  } else if (target == DeviceMode::UsbWrite) {
+    ok = gStorageManager.enterUsbWrite(gModeController, isRunActive, err);
+  } else if (curState == DeviceMode::UsbWrite) {
+    ok = gStorageManager.exitUsbWriteToRun(gModeController, isRunActive, err);
+    if (!ok && gModeController.currentState() == DeviceMode::UsbWrite &&
+        !gModeController.hostSafeEjected()) {
+      gLastStatusText = "Safely eject drive on PC first";
+      return makeErrorResponseJson(
+          cmdId, "SAFE_EJECT_REQUIRED", "Safely eject drive on PC first");
+    }
+  } else {
+    ok = gStorageManager.exitBleEditToRun(gModeController, isRunActive, err);
+  }
+
   if (!ok) {
     if (gModeController.currentState() == DeviceMode::SdFault) {
       gLastStatusText = gStorageManager.sdStatusText();
@@ -298,10 +347,17 @@ std::string handleSetMode(uint32_t cmdId, JsonObjectConst reqObj) {
         cmdId, "MODE_CHANGE_FAILED", err.empty() ? "Mode transition failed" : err);
   }
 
+  gReportedSafeEject = false;
   if (target == DeviceMode::Run && gDispatcher) {
     gDispatcher->updateConfig(gStorageManager.config());
   }
-  gLastStatusText = (target == DeviceMode::BleEdit) ? "BLE edit mode" : "Ready";
+  if (target == DeviceMode::BleEdit) {
+    gLastStatusText = "BLE edit mode";
+  } else if (target == DeviceMode::UsbWrite) {
+    gLastStatusText = "USB RW - Eject on PC first";
+  } else {
+    gLastStatusText = "Ready";
+  }
   gBleService.queueEventJson(serializeModeChangedJson());
 
   JsonDocument doc;
@@ -311,6 +367,7 @@ std::string handleSetMode(uint32_t cmdId, JsonObjectConst reqObj) {
   data["mode"] = deviceModeToString(gModeController.currentState());
   data["sdHealthy"] = gStorageManager.sdHealthy();
   data["sdStatus"] = gStorageManager.sdStatusText();
+  populateMscTelemetryFields(data);
   std::string out;
   serializeJson(doc, out);
   return out;
@@ -1093,6 +1150,19 @@ void loop() {
   if (gHasTerminalOverlay &&
       static_cast<int32_t>(nowMs - gTerminalOverlayUntilMs) >= 0) {
     gHasTerminalOverlay = false;
+  }
+
+  // Surface host safe-eject handoff live on LCD and BLE while in USB_WRITE.
+  const DeviceMode postTickMode = gModeController.currentState();
+  const bool safeEjectedNow = gModeController.hostSafeEjected();
+  if (postTickMode == DeviceMode::UsbWrite && safeEjectedNow) {
+    if (!gReportedSafeEject) {
+      gReportedSafeEject = true;
+      gLastStatusText = "Ejected - Ready to reclaim";
+      gBleService.queueEventJson(serializeModeChangedJson());
+    }
+  } else {
+    gReportedSafeEject = false;
   }
 
   // 4. Update APA102 LED and ST7735S LCD.

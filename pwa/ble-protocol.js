@@ -1037,11 +1037,11 @@ export class ScriptKnifeBleClient {
   }
 
   async setMode(mode) {
-    if (mode === 'USB_WRITE') {
-      throw new BleProtocolError('USB_WRITE mode is not supported in Milestone 2', 'MODE_UNSUPPORTED');
-    }
-    if (mode !== 'RUN' && mode !== 'BLE_EDIT') {
-      throw new BleProtocolError(`Invalid mode: ${String(mode)}`, 'INVALID_PARAMS');
+    if (mode !== 'RUN' && mode !== 'BLE_EDIT' && mode !== 'USB_WRITE') {
+      throw new BleProtocolError(
+        `Invalid mode: ${String(mode)} (expected 'RUN', 'BLE_EDIT', or 'USB_WRITE')`,
+        'INVALID_PARAMS',
+      );
     }
     return this.sendCommand('set_mode', { mode });
   }

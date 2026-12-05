@@ -271,13 +271,95 @@ int32_t readUnalignedSectors(uint8_t pdrv,
   return static_cast<int32_t>(bufsize);
 }
 
+__attribute__((noinline))
+int32_t readUnalignedRawSectors(sdmmc_card_t* card,
+                                uint16_t sectorSize,
+                                uint64_t startByte,
+                                void* buffer,
+                                uint32_t bufsize) {
+  if (card == nullptr || sectorSize > kExpectedSectorBytes) {
+    return -1;
+  }
+
+  alignas(4) uint8_t sectorBuf[kExpectedSectorBytes];
+  uint8_t* dst = static_cast<uint8_t*>(buffer);
+  uint32_t remaining = bufsize;
+  uint64_t curByte = startByte;
+
+  while (remaining > 0) {
+    const size_t curLba = static_cast<size_t>(curByte / sectorSize);
+    const uint32_t inSectorOffset = static_cast<uint32_t>(curByte % sectorSize);
+    const uint32_t chunk = std::min<uint32_t>(
+        remaining, static_cast<uint32_t>(sectorSize) - inSectorOffset);
+    if (sdmmc_read_sectors(card, sectorBuf, curLba, 1) != ESP_OK) {
+      return -1;
+    }
+    std::memcpy(dst, sectorBuf + inSectorOffset, chunk);
+    dst += chunk;
+    curByte += chunk;
+    remaining -= chunk;
+  }
+
+  return static_cast<int32_t>(bufsize);
+}
+
+__attribute__((noinline))
+int32_t writeUnalignedRawSectors(sdmmc_card_t* card,
+                                 uint16_t sectorSize,
+                                 uint64_t startByte,
+                                 const uint8_t* buffer,
+                                 uint32_t bufsize) {
+  if (card == nullptr || sectorSize > kExpectedSectorBytes) {
+    return -1;
+  }
+
+  alignas(4) uint8_t sectorBuf[kExpectedSectorBytes];
+  const uint8_t* src = buffer;
+  uint32_t remaining = bufsize;
+  uint64_t curByte = startByte;
+
+  while (remaining > 0) {
+    const size_t curLba = static_cast<size_t>(curByte / sectorSize);
+    const uint32_t inSectorOffset = static_cast<uint32_t>(curByte % sectorSize);
+    const uint32_t chunk = std::min<uint32_t>(
+        remaining, static_cast<uint32_t>(sectorSize) - inSectorOffset);
+    if (inSectorOffset != 0U || chunk != sectorSize) {
+      if (sdmmc_read_sectors(card, sectorBuf, curLba, 1) != ESP_OK) {
+        return -1;
+      }
+    }
+    std::memcpy(sectorBuf + inSectorOffset, src, chunk);
+    if (sdmmc_write_sectors(card, sectorBuf, curLba, 1) != ESP_OK) {
+      return -1;
+    }
+    src += chunk;
+    curByte += chunk;
+    remaining -= chunk;
+  }
+
+  return static_cast<int32_t>(bufsize);
+}
+
 }  // namespace
 
 StorageManager* StorageManager::s_instance_ = nullptr;
 
+bool StorageManager::isMscWritableStatic() {
+  const StorageManager* self = s_instance_;
+  return self != nullptr && self->mscWritable_.load(std::memory_order_acquire);
+}
+
+MscStartStopSnapshot StorageManager::startStopSnapshot() const {
+  MscStartStopSnapshot snap{};
+  snap.count = startStopCount_.load(std::memory_order_acquire);
+  snap.lastPowerCondition = lastStartStopPower_.load(std::memory_order_acquire);
+  snap.lastStart = lastStartStopStart_.load(std::memory_order_acquire);
+  snap.lastLoadEject = lastStartStopLoadEject_.load(std::memory_order_acquire);
+  return snap;
+}
+
 extern "C" bool tud_msc_is_writable_cb(uint8_t /*lun*/) {
-  // Milestone 1 USB Mass Storage is strictly read-only.
-  return false;
+  return StorageManager::isMscWritableStatic();
 }
 
 bool StorageManager::mountSdAndVerifyGeometryLocked(const char*& outFaultLabel) {
@@ -343,6 +425,68 @@ bool StorageManager::mountSdAndVerifyGeometryLocked(const char*& outFaultLabel) 
   return true;
 }
 
+bool StorageManager::mountRawSdLocked(const char*& outFaultLabel) {
+  outFaultLabel = "SD UNREADABLE";
+  unmountRawSdLocked();
+  sectorSize_ = 0;
+  sectorCount_ = 0;
+
+  sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+  host.flags = SDMMC_HOST_FLAG_4BIT;
+  host.slot = SDMMC_HOST_SLOT_1;
+  host.max_freq_khz = SDMMC_FREQ_DEFAULT;
+
+  sdmmc_slot_config_t slotConfig = SDMMC_SLOT_CONFIG_DEFAULT();
+#ifdef SOC_SDMMC_USE_GPIO_MATRIX
+  slotConfig.clk = static_cast<gpio_num_t>(PIN_SD_CLK);
+  slotConfig.cmd = static_cast<gpio_num_t>(PIN_SD_CMD);
+  slotConfig.d0 = static_cast<gpio_num_t>(PIN_SD_D0);
+  slotConfig.d1 = static_cast<gpio_num_t>(PIN_SD_D1);
+  slotConfig.d2 = static_cast<gpio_num_t>(PIN_SD_D2);
+  slotConfig.d3 = static_cast<gpio_num_t>(PIN_SD_D3);
+  slotConfig.width = 4;
+#endif
+
+  if (sdmmc_host_init() != ESP_OK) {
+    outFaultLabel = "SD UNREADABLE";
+    return false;
+  }
+
+  if (sdmmc_host_init_slot(SDMMC_HOST_SLOT_1, &slotConfig) != ESP_OK) {
+    sdmmc_host_deinit();
+    outFaultLabel = "SD UNREADABLE";
+    return false;
+  }
+
+  rawCard_ = sdmmc_card_t{};
+  if (sdmmc_card_init(&host, &rawCard_) != ESP_OK) {
+    sdmmc_host_deinit();
+    outFaultLabel = "NO SD CARD";
+    return false;
+  }
+
+  if (rawCard_.csd.sector_size != static_cast<int>(kExpectedSectorBytes) ||
+      rawCard_.csd.capacity <= 0) {
+    sdmmc_host_deinit();
+    rawCard_ = sdmmc_card_t{};
+    outFaultLabel = "SD UNREADABLE";
+    return false;
+  }
+
+  sectorSize_ = static_cast<uint16_t>(rawCard_.csd.sector_size);
+  sectorCount_ = static_cast<uint32_t>(rawCard_.csd.capacity);
+  rawSdActive_ = true;
+  return true;
+}
+
+void StorageManager::unmountRawSdLocked() {
+  if (rawSdActive_) {
+    sdmmc_host_deinit();
+    rawCard_ = sdmmc_card_t{};
+    rawSdActive_ = false;
+  }
+}
+
 void StorageManager::cleanStaleTempAndBackupFilesLocked() {
   cleanDirTempAndBackupFiles("/");
   cleanDirTempAndBackupFiles(kScriptsDir);
@@ -353,20 +497,22 @@ bool StorageManager::begin(ModeController& modeCtrl) {
   modeCtrl_ = &modeCtrl;
   sdHealthy_.store(false, std::memory_order_release);
   mscAttached_.store(false, std::memory_order_release);
+  mscWritable_.store(false, std::memory_order_release);
   sectorSize_ = 0;
   sectorCount_ = 0;
   pdrv_ = 0;
   config_ = defaultAppConfig();
   catalog_.clear();
-  msc_.vendorID("LILYGO");
-  msc_.productID("ScriptKnife RO");
-  msc_.productRevision("1.0");
+  msc_.vendorID("LILYGO  ");
+  msc_.productID("ScriptKnife RO  ");
+  msc_.productRevision("1.0 ");
   msc_.mediaPresent(false);
 
   const char* faultLabel = "SD UNREADABLE";
   bool mounted = false;
   {
     std::lock_guard<std::mutex> busLock(sdBusMu_);
+    unmountRawSdLocked();
     mounted = mountSdAndVerifyGeometryLocked(faultLabel);
     if (mounted) {
       loadConfigLocked();
@@ -378,7 +524,7 @@ bool StorageManager::begin(ModeController& modeCtrl) {
     return false;
   }
 
-  if (!prepareReadOnlyMsc()) {
+  if (!prepareMsc(false)) {
     {
       std::lock_guard<std::mutex> busLock(sdBusMu_);
       SD_MMC.end();
@@ -538,7 +684,7 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
 
   // Prepare USB MSC geometry/callbacks with mediaPresent(false) first so the host
   // cannot issue READ10 before sdHealthy_ is true and RUN mode is committed.
-  if (!prepareReadOnlyMsc()) {
+  if (!prepareMsc(false)) {
     {
       std::lock_guard<std::mutex> busLock(sdBusMu_);
       SD_MMC.end();
@@ -549,6 +695,7 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
     return false;
   }
 
+  mscWritable_.store(false, std::memory_order_release);
   sdHealthy_.store(true, std::memory_order_release);
   sdStatusText_ = "OK";
   mscAttached_.store(true, std::memory_order_release);
@@ -574,6 +721,257 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
   return true;
 }
 
+bool StorageManager::enterUsbWrite(ModeController& modeCtrl,
+                                   bool isRunActive,
+                                   std::string& err) {
+  err.clear();
+  modeCtrl_ = &modeCtrl;
+
+  if (!sdHealthy()) {
+    err = "microSD unavailable";
+    return false;
+  }
+
+  if (!modeCtrl.beginTransition(DeviceMode::UsbWrite, isRunActive, err)) {
+    return false;
+  }
+
+  // Block and detach read-only MSC, then drain all in-flight MSC callbacks to 0.
+  mscWritable_.store(false, std::memory_order_release);
+  mscAttached_.store(false, std::memory_order_release);
+  msc_.mediaPresent(false);
+  notifyHostMediaRemoved();
+
+  if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("MSC DRAIN TIMEOUT");
+    err = "Timed out draining USB MSC callbacks";
+    return false;
+  }
+
+  // Unmount FAT VFS completely (zero open VFS handles) and switch to raw 4-bit SDMMC.
+  sdHealthy_.store(false, std::memory_order_release);
+  const char* faultLabel = "SD UNREADABLE";
+  bool rawMounted = false;
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    if (SD_MMC.cardType() != CARD_NONE) {
+      cleanStaleTempAndBackupFilesLocked();
+    }
+    SD_MMC.end();
+    rawMounted = mountRawSdLocked(faultLabel);
+  }
+
+  if (!rawMounted) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault(faultLabel);
+    err = "Failed to initialize raw microSD card for USB_WRITE";
+    return false;
+  }
+
+  if (!prepareMsc(true)) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      unmountRawSdLocked();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD UNREADABLE");
+    err = "Failed to configure writable USB MSC";
+    return false;
+  }
+
+  mscWritable_.store(true, std::memory_order_release);
+  sdHealthy_.store(true, std::memory_order_release);
+  sdStatusText_ = "OK";
+  mscAttached_.store(true, std::memory_order_release);
+
+  if (!modeCtrl.commitTransition(true)) {
+    mscWritable_.store(false, std::memory_order_release);
+    mscAttached_.store(false, std::memory_order_release);
+    sdHealthy_.store(false, std::memory_order_release);
+    msc_.mediaPresent(false);
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      unmountRawSdLocked();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD UNREADABLE");
+    err = "Failed to publish USB_WRITE mode";
+    return false;
+  }
+
+  // Expose media and pulse DWC2 soft-reattach so Windows re-queries SCSI MODE_SENSE6
+  // with write_protected=false and mounts TDONGLE Read-Write.
+  msc_.mediaPresent(true);
+  triggerHostUsbReattach();
+  return true;
+}
+
+bool StorageManager::exitUsbWriteToRun(ModeController& modeCtrl,
+                                       bool isRunActive,
+                                       std::string& err) {
+  err.clear();
+  modeCtrl_ = &modeCtrl;
+
+  // Enforces hostSafeEjected() == true inside ModeController::beginTransition().
+  if (!modeCtrl.beginTransition(DeviceMode::Run, isRunActive, err)) {
+    return false;
+  }
+
+  mscWritable_.store(false, std::memory_order_release);
+  mscAttached_.store(false, std::memory_order_release);
+  msc_.mediaPresent(false);
+  notifyHostMediaRemoved();
+
+  if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      unmountRawSdLocked();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("MSC DRAIN TIMEOUT");
+    err = "Timed out draining USB MSC callbacks";
+    return false;
+  }
+
+  sdHealthy_.store(false, std::memory_order_release);
+  bool remounted = false;
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    unmountRawSdLocked();
+    const char* faultLabel = "SD REMOUNT FAILED";
+    remounted = mountSdAndVerifyGeometryLocked(faultLabel);
+    if (remounted) {
+      cleanStaleTempAndBackupFilesLocked();
+      loadConfigLocked();
+      scanCatalogLocked();
+    }
+  }
+
+  if (!remounted) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to remount microSD card";
+    return false;
+  }
+
+  if (!prepareMsc(false)) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to re-attach read-only USB MSC";
+    return false;
+  }
+
+  mscWritable_.store(false, std::memory_order_release);
+  sdHealthy_.store(true, std::memory_order_release);
+  sdStatusText_ = "OK";
+  mscAttached_.store(true, std::memory_order_release);
+
+  if (!modeCtrl.commitTransition(true)) {
+    mscAttached_.store(false, std::memory_order_release);
+    sdHealthy_.store(false, std::memory_order_release);
+    msc_.mediaPresent(false);
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to publish RUN mode";
+    return false;
+  }
+
+  msc_.mediaPresent(true);
+  triggerHostUsbReattach();
+  return true;
+}
+
+bool StorageManager::recoverSdFaultToRun(ModeController& modeCtrl,
+                                         bool isRunActive,
+                                         std::string& err) {
+  err.clear();
+  modeCtrl_ = &modeCtrl;
+
+  if (!modeCtrl.beginTransition(DeviceMode::Run, isRunActive, err)) {
+    return false;
+  }
+
+  mscWritable_.store(false, std::memory_order_release);
+  mscAttached_.store(false, std::memory_order_release);
+  msc_.mediaPresent(false);
+  notifyHostMediaRemoved();
+
+  if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("MSC DRAIN TIMEOUT");
+    err = "Timed out draining USB MSC callbacks";
+    return false;
+  }
+
+  const char* faultLabel = "NO SD CARD";
+  bool mounted = false;
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    unmountRawSdLocked();
+    SD_MMC.end();
+    mounted = mountSdAndVerifyGeometryLocked(faultLabel);
+    if (mounted) {
+      cleanStaleTempAndBackupFilesLocked();
+      loadConfigLocked();
+      scanCatalogLocked();
+    }
+  }
+
+  if (!mounted) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault(faultLabel);
+    err = std::string("microSD unavailable (") + faultLabel + ")";
+    return false;
+  }
+
+  if (!prepareMsc(false)) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD UNREADABLE");
+    err = "Failed to re-attach read-only USB MSC";
+    return false;
+  }
+
+  mscWritable_.store(false, std::memory_order_release);
+  sdHealthy_.store(true, std::memory_order_release);
+  sdStatusText_ = "OK";
+  mscAttached_.store(true, std::memory_order_release);
+
+  if (!modeCtrl.commitTransition(true)) {
+    mscAttached_.store(false, std::memory_order_release);
+    sdHealthy_.store(false, std::memory_order_release);
+    msc_.mediaPresent(false);
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to publish RUN mode";
+    return false;
+  }
+
+  msc_.mediaPresent(true);
+  triggerHostUsbReattach();
+  return true;
+}
+
 bool StorageManager::readEditableFile(const std::string& path,
                                       std::string& outRaw,
                                       std::string& outErrCode,
@@ -594,7 +992,7 @@ bool StorageManager::readEditableFile(const std::string& path,
   }
 
   std::lock_guard<std::mutex> busLock(sdBusMu_);
-  if (!sdHealthy()) {
+  if (!sdHealthy() || rawSdActive_) {
     outErrCode = "SD_UNAVAILABLE";
     outErrMsg = "microSD unavailable";
     return false;
@@ -675,7 +1073,7 @@ bool StorageManager::writeFileAtomic(const std::string& path,
   }
 
   std::lock_guard<std::mutex> busLock(sdBusMu_);
-  if (!sdHealthy()) {
+  if (!sdHealthy() || rawSdActive_) {
     outErrCode = "SD_UNAVAILABLE";
     outErrMsg = "microSD unavailable";
     return false;
@@ -805,7 +1203,7 @@ bool StorageManager::deleteFileSafe(const std::string& path,
   }
 
   std::lock_guard<std::mutex> busLock(sdBusMu_);
-  if (!sdHealthy()) {
+  if (!sdHealthy() || rawSdActive_) {
     outErrCode = "SD_UNAVAILABLE";
     outErrMsg = "microSD unavailable";
     return false;
@@ -837,10 +1235,15 @@ void StorageManager::setRequireConfirmTapRuntime(bool enabled) {
 }
 
 void StorageManager::enterSdFault(const char* statusText) {
+  mscWritable_.store(false, std::memory_order_release);
   sdHealthy_.store(false, std::memory_order_release);
   mscAttached_.store(false, std::memory_order_release);
   msc_.mediaPresent(false);
   notifyHostMediaRemoved();
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    unmountRawSdLocked();
+  }
   sdStatusText_ = statusText;
   config_ = defaultAppConfig();
   catalog_.clear();
@@ -912,12 +1315,13 @@ void StorageManager::scanCatalogLocked() {
             });
 }
 
-bool StorageManager::prepareReadOnlyMsc() {
+bool StorageManager::prepareMsc(bool writable) {
   msc_.mediaPresent(false);
   mscAttached_.store(false, std::memory_order_release);
-  msc_.vendorID("LILYGO");
-  msc_.productID("ScriptKnife RO");
-  msc_.productRevision("1.0");
+  mscWritable_.store(false, std::memory_order_release);
+  msc_.vendorID("LILYGO  ");
+  msc_.productID(writable ? "ScriptKnife RW  " : "ScriptKnife RO  ");
+  msc_.productRevision("1.0 ");
   msc_.onStartStop(&StorageManager::onMscStartStop);
   msc_.onRead(&StorageManager::onMscRead);
   msc_.onWrite(&StorageManager::onMscWrite);
@@ -928,7 +1332,7 @@ bool StorageManager::prepareReadOnlyMsc() {
     return false;
   }
 
-  // Keep media hidden until caller marks sdHealthy_ and commits RUN mode.
+  // Keep media hidden until caller marks sdHealthy_ and commits target mode.
   msc_.mediaPresent(false);
   return true;
 }
@@ -968,6 +1372,18 @@ int32_t StorageManager::onMscRead(uint32_t lba,
     return -1;
   }
 
+  if (self->rawSdActive_) {
+    const bool bufAligned = (reinterpret_cast<uintptr_t>(buffer) & 0x3U) == 0U;
+    if (offset == 0U && (bufsize % self->sectorSize_) == 0U && bufAligned) {
+      const size_t count = static_cast<size_t>(bufsize / self->sectorSize_);
+      const esp_err_t res =
+          sdmmc_read_sectors(&self->rawCard_, buffer, static_cast<size_t>(lba), count);
+      return (res == ESP_OK) ? static_cast<int32_t>(bufsize) : -1;
+    }
+    return readUnalignedRawSectors(
+        &self->rawCard_, self->sectorSize_, startByte, buffer, bufsize);
+  }
+
   if (offset == 0 && (bufsize % self->sectorSize_) == 0) {
     const UINT count = static_cast<UINT>(bufsize / self->sectorSize_);
     const DRESULT res = disk_read(self->pdrv_,
@@ -980,23 +1396,88 @@ int32_t StorageManager::onMscRead(uint32_t lba,
   return readUnalignedSectors(self->pdrv_, self->sectorSize_, startByte, buffer, bufsize);
 }
 
-int32_t StorageManager::onMscWrite(uint32_t /*lba*/,
-                                   uint32_t /*offset*/,
-                                   uint8_t* /*buffer*/,
-                                   uint32_t /*bufsize*/) {
-  // Strictly read-only in Milestone 1.
-  return -1;
+int32_t StorageManager::onMscWrite(uint32_t lba,
+                                   uint32_t offset,
+                                   uint8_t* buffer,
+                                   uint32_t bufsize) {
+  StorageManager* self = s_instance_;
+  MscCallbackGuard guard(self != nullptr ? self->modeCtrl_ : nullptr);
+  if (!guard.entered() ||
+      self == nullptr ||
+      !self->sdHealthy_.load(std::memory_order_acquire) ||
+      !self->mscAttached_.load(std::memory_order_acquire)) {
+    return -1;
+  }
+  if (!self->mscWritable_.load(std::memory_order_acquire)) {
+    if (tud_inited()) {
+      tud_msc_set_sense(0, SCSI_SENSE_DATA_PROTECT, 0x27, 0x00);
+    }
+    return -1;
+  }
+  if (bufsize == 0) {
+    return 0;
+  }
+  if (buffer == nullptr || self->sectorSize_ == 0) {
+    return -1;
+  }
+
+  const uint64_t totalBytes =
+      static_cast<uint64_t>(self->sectorCount_) * self->sectorSize_;
+  const uint64_t startByte =
+      static_cast<uint64_t>(lba) * self->sectorSize_ + offset;
+  if (startByte >= totalBytes || bufsize > totalBytes - startByte) {
+    return -1;
+  }
+
+  // Clear any prior safe-eject state before acquiring sdBusMu_ (preserving lock order).
+  if (self->modeCtrl_ != nullptr) {
+    self->modeCtrl_->clearHostSafeEject();
+  }
+
+  std::lock_guard<std::mutex> busLock(self->sdBusMu_);
+  if (!self->sdHealthy_.load(std::memory_order_acquire) ||
+      !self->mscAttached_.load(std::memory_order_acquire) ||
+      !self->mscWritable_.load(std::memory_order_acquire) ||
+      !self->rawSdActive_) {
+    return -1;
+  }
+
+  const bool bufAligned = (reinterpret_cast<uintptr_t>(buffer) & 0x3U) == 0U;
+  if (offset == 0U && (bufsize % self->sectorSize_) == 0U && bufAligned) {
+    const size_t count = static_cast<size_t>(bufsize / self->sectorSize_);
+    const esp_err_t res =
+        sdmmc_write_sectors(&self->rawCard_, buffer, static_cast<size_t>(lba), count);
+    return (res == ESP_OK) ? static_cast<int32_t>(bufsize) : -1;
+  }
+
+  return writeUnalignedRawSectors(
+      &self->rawCard_, self->sectorSize_, startByte, buffer, bufsize);
 }
 
-bool StorageManager::onMscStartStop(uint8_t /*powerCondition*/,
+bool StorageManager::onMscStartStop(uint8_t powerCondition,
                                     bool start,
                                     bool loadEject) {
   StorageManager* self = s_instance_;
-  if (self != nullptr && self->modeCtrl_ != nullptr) {
-    if (!start && loadEject) {
-      self->modeCtrl_->onHostSafeEject();
-    } else if (start) {
-      self->modeCtrl_->clearHostSafeEject();
+  if (self != nullptr) {
+    self->lastStartStopPower_.store(powerCondition, std::memory_order_release);
+    self->lastStartStopStart_.store(start, std::memory_order_release);
+    self->lastStartStopLoadEject_.store(loadEject, std::memory_order_release);
+    self->startStopCount_.fetch_add(1U, std::memory_order_acq_rel);
+
+    if (self->modeCtrl_ != nullptr) {
+      if (!start && loadEject) {
+        self->modeCtrl_->onHostSafeEject();
+        if (self->mscWritable_.load(std::memory_order_acquire)) {
+          // Unload writable LUN immediately upon host safe-eject so no stray
+          // post-eject sector writes can occur before the user reclaims to RUN.
+          self->mscWritable_.store(false, std::memory_order_release);
+          self->mscAttached_.store(false, std::memory_order_release);
+          self->msc_.mediaPresent(false);
+          notifyHostMediaRemoved();
+        }
+      } else if (start && self->mscAttached_.load(std::memory_order_acquire)) {
+        self->modeCtrl_->clearHostSafeEject();
+      }
     }
   }
   return true;

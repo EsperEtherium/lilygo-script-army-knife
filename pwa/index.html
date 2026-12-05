@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0b1117" />
     <meta
       name="description"
-      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 3: Script Runner, Quick Type, and BLE_EDIT)"
+      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 4: Script Runner, BLE_EDIT, and Gated USB_WRITE)"
     />
     <title>LilyGO Script Army Knife</title>
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -22,7 +22,7 @@
           <div>
             <h1>ScriptKnife</h1>
             <p class="subtitle">
-              LILYGO T-Dongle-S3 • Milestone 3 (Script Runner + BLE_EDIT)
+              LILYGO T-Dongle-S3 • Milestone 4 (Script Runner, BLE_EDIT &amp; Gated USB_WRITE)
             </p>
           </div>
         </div>
@@ -368,6 +368,37 @@
             </div>
           </form>
         </details>
+      </section>
+
+      <section id="usb-write-card" class="card card-wide">
+        <div class="card-header card-header-wrap">
+          <div class="header-title-group">
+            <h2>USB Write Mode &amp; Safe-Eject Handoff</h2>
+            <span id="usb-write-chip" class="badge badge-muted">Disconnected</span>
+          </div>
+          <button id="toggle-usb-write-btn" type="button" class="btn btn-warn" disabled>
+            Enter USB_WRITE
+          </button>
+        </div>
+
+        <div id="usb-write-banner" class="banner banner-warn" hidden></div>
+
+        <dl class="kv-grid kv-grid-wide">
+          <dt>Safe-Eject Handoff</dt>
+          <dd id="usb-safe-eject-status">--</dd>
+          <dt>USB_WRITE Gate</dt>
+          <dd id="usb-write-gate-status">--</dd>
+          <dt>onStartStop Telemetry</dt>
+          <dd id="usb-startstop-telemetry">--</dd>
+        </dl>
+
+        <p id="usb-write-note" class="muted small">
+          Unmounts ESP32 VFS and exposes the microSD card as a writable USB drive on the host PC
+          (use a spare microSD card for initial tests). Reclaiming <code>RUN</code> mode strictly
+          requires safely ejecting <code>TDONGLE</code> on the PC first — no fixed-delay timer
+          fallback is used.
+        </p>
+        <p id="usb-write-error" class="field-error" hidden></p>
       </section>
 
       <section class="card card-wide">

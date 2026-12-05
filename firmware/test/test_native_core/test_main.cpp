@@ -2281,6 +2281,73 @@ void test_disable_physical_confirm_tap_bypasses_button_for_normal_actions(void) 
                         static_cast<int>(dispatcher.currentStatus().stage));
 }
 
+void test_usb_write_requires_safe_eject_and_faults_on_remount_failure(void) {
+  ModeController modeCtrl;
+  std::string err;
+
+  // 1. Direct BleEdit <-> UsbWrite transitions must be rejected; must route via Run.
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::UsbWrite, false, err));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit),
+                        static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+
+  // 2. Enter UsbWrite from Run (draining in-flight MSC callbacks before commit).
+  TEST_ASSERT_TRUE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::UsbWrite, false, err));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_FALSE(modeCtrl.commitTransition(true));
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_TRUE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::UsbWrite),
+                        static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.hostSafeEjected());
+
+  // 3. BLE disconnect during UsbWrite must NOT yank media away from host PC.
+  TEST_ASSERT_FALSE(modeCtrl.onBleDisconnectedDuringEdit());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::UsbWrite),
+                        static_cast<int>(modeCtrl.publishedMode()));
+
+  // 4. Exiting UsbWrite -> Run WITHOUT host safe-eject is refused cleanly.
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_EQUAL_STRING("Safely eject drive on PC first", err.c_str());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::UsbWrite),
+                        static_cast<int>(modeCtrl.publishedMode()));
+
+  // Direct UsbWrite -> BleEdit is also refused even after safe-eject.
+  modeCtrl.onHostSafeEject();
+  TEST_ASSERT_TRUE(modeCtrl.hostSafeEjected());
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::UsbWrite),
+                        static_cast<int>(modeCtrl.publishedMode()));
+
+  // 5. With hostSafeEjected == true and callbacks drained, UsbWrite -> Run commits cleanly.
+  TEST_ASSERT_TRUE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_FALSE(modeCtrl.commitTransition(true));
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.hostSafeEjected());
+
+  // 6. Failed remount on UsbWrite -> Run transitions to SdFault and blocks edit/write modes.
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::UsbWrite, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  modeCtrl.onHostSafeEject();
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(false));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::SdFault),
+                        static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::UsbWrite, false, err));
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -2324,5 +2391,6 @@ int main(int argc, char** argv) {
   RUN_TEST(test_opt_in_auto_uac_abort_and_disconnect_cancels_unsent_alt_y);
   RUN_TEST(test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group);
   RUN_TEST(test_disable_physical_confirm_tap_bypasses_button_for_normal_actions);
+  RUN_TEST(test_usb_write_requires_safe_eject_and_faults_on_remount_failure);
   return UNITY_END();
 }

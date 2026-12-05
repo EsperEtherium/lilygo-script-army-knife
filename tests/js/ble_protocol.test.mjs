@@ -924,7 +924,7 @@ test('Milestone 2 negotiated chunkMaxBytes=180 round-trip, fallback on failure/u
   await client.disconnect();
 });
 
-test('deleteFile blocks protected paths, setMode blocks USB_WRITE, setConfig & mode_changed work cleanly', async () => {
+test('deleteFile blocks protected paths, setMode validates mode names, setConfig & mode_changed work cleanly', async () => {
   const receivedCommands = [];
   const receivedEvents = [];
 
@@ -974,11 +974,7 @@ test('deleteFile blocks protected paths, setMode blocks USB_WRITE, setConfig & m
     (err) => err instanceof Error && err.code === 'INVALID_PATH',
   );
 
-  // USB_WRITE and invalid modes rejected client-side with zero BLE writes.
-  await assert.rejects(
-    () => client.setMode('USB_WRITE'),
-    (err) => err instanceof Error && err.code === 'MODE_UNSUPPORTED',
-  );
+  // Invalid mode names rejected client-side with zero BLE writes.
   await assert.rejects(
     () => client.setMode('UNKNOWN'),
     (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
@@ -1450,6 +1446,98 @@ test('setConfirmTap sends set_confirm_tap command and validates boolean input', 
   const onRes = await client.setConfirmTap(true);
   assert.equal(onRes.requireConfirmTap, true);
   assert.deepEqual(received[1].params, { requireConfirmTap: true });
+
+  await client.disconnect();
+});
+
+test('setMode supports USB_WRITE, surfaces SAFE_EJECT_REQUIRED before safe-eject, and reclaims RUN cleanly', async () => {
+  let currentMode = 'RUN';
+  let hostSafeEjected = false;
+  const receivedEvents = [];
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      if (msg.cmd === 'set_mode') {
+        const target = msg.params.mode;
+        if (currentMode === 'USB_WRITE' && target === 'RUN' && !hostSafeEjected) {
+          await env.sendPeripheralJson(
+            {
+              id: msg.id,
+              ok: false,
+              error: {
+                code: 'SAFE_EJECT_REQUIRED',
+                message: 'Safely eject drive on PC first',
+              },
+            },
+            { msgId: 97 },
+          );
+          return;
+        }
+        currentMode = target;
+        if (target !== 'USB_WRITE') {
+          hostSafeEjected = false;
+        }
+        const payload = {
+          mode: currentMode,
+          sdHealthy: true,
+          sdStatus: 'OK',
+          usbWriteEnabled: true,
+          hostSafeEjected,
+          mscStartStop: {
+            count: hostSafeEjected ? 1 : 0,
+            powerCondition: 0,
+            start: false,
+            loadEject: hostSafeEjected,
+          },
+        };
+        await env.sendPeripheralJson(
+          { event: 'mode_changed', ...payload },
+          { msgId: 98 },
+        );
+        await env.sendPeripheralJson(
+          { id: msg.id, ok: true, data: payload },
+          { msgId: 99 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({
+    bluetooth: env.createBluetooth(),
+    onEvent: (evt) => receivedEvents.push(evt),
+  });
+  await client.connect();
+
+  const enterRes = await client.setMode('USB_WRITE');
+  assert.equal(enterRes.mode, 'USB_WRITE');
+  assert.equal(enterRes.hostSafeEjected, false);
+
+  await assert.rejects(
+    () => client.setMode('RUN'),
+    (err) =>
+      err instanceof Error &&
+      err.code === 'SAFE_EJECT_REQUIRED' &&
+      err.message === 'Safely eject drive on PC first',
+  );
+
+  hostSafeEjected = true;
+  await env.sendPeripheralJson(
+    {
+      event: 'mode_changed',
+      mode: 'USB_WRITE',
+      sdHealthy: true,
+      sdStatus: 'OK',
+      usbWriteEnabled: true,
+      hostSafeEjected: true,
+      mscStartStop: { count: 1, powerCondition: 0, start: false, loadEject: true },
+    },
+    { msgId: 100 },
+  );
+
+  const reclaimRes = await client.setMode('RUN');
+  assert.equal(reclaimRes.mode, 'RUN');
+  assert.equal(reclaimRes.hostSafeEjected, false);
+  assert.equal(receivedEvents.some((e) => e.hostSafeEjected === true), true);
 
   await client.disconnect();
 });

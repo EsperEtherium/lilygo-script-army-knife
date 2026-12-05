@@ -104,6 +104,18 @@ bool ModeController::beginTransition(DeviceMode target, bool isRunActive, std::s
     err = "Already in requested mode";
     return false;
   }
+  if (publishedMode_ == DeviceMode::SdFault && target != DeviceMode::Run) {
+    err = "Recover to RUN mode before entering edit/write mode";
+    return false;
+  }
+  if (publishedMode_ == DeviceMode::BleEdit && target == DeviceMode::UsbWrite) {
+    err = "Return to RUN mode before entering USB_WRITE";
+    return false;
+  }
+  if (publishedMode_ == DeviceMode::UsbWrite && target == DeviceMode::BleEdit) {
+    err = "Return to RUN mode before entering BLE_EDIT";
+    return false;
+  }
   if (publishedMode_ == DeviceMode::UsbWrite &&
       target != DeviceMode::SdFault &&
       !hostSafeEjected_) {

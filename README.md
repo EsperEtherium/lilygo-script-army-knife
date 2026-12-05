@@ -189,3 +189,21 @@ Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script bi
 - [ ] **HW-3.2 Read-Only Linux Diagnostics (`PENDING — Deferred, no Linux host on hand`):** On an attended Linux host with a focused terminal (or `Ctrl+Alt+T`), run `linux-net-diag.sh`; verify `mktemp` creates a `700`-mode temp script, runs cleanly, and removes it on exit.
 - [x] **HW-3.3 Manual Elevation & Previewed State Changes (`PASSED`):** Verified preview-first Windows admin scripts (`autoApproveUac: false`) with manual operator UAC approval, before/after preview table, safe decline (`N`), and preservation of unrelated host settings.
 - [x] **HW-3.4 Attended Opt-In Automatic UAC Evaluation (`PASSED`):** Verified opt-in `autoApproveUac` disclosures (`"Includes automatic UAC approval"` on PWA + LCD), fresh `GPIO0` confirmation, single approval attempt with separate `"Approval keystroke sent"` vs `"HID reports sent"`, and abort/disconnect cancellation before `uacDelayMs`.
+
+---
+
+## 12. Milestone 4 Hardware-Gated `USB_WRITE` & Safe-Eject Rules
+
+- **Exclusive Raw-Sector Ownership:** Entering `USB_WRITE` drains in-flight MSC callbacks, unmounts ESP32 FAT VFS completely (`SD_MMC.end()`, zero open VFS handles), initializes raw 4-bit SDMMC sector I/O (`sdmmc_read_sectors` / `sdmmc_write_sectors`), and soft-reattaches USB MSC as writable (`ScriptKnife RW`). All HID actions and `BLE_EDIT` file operations are paused while `USB_WRITE` is active.
+- **Mandatory Host Safe-Eject Handoff (Zero Timer Fallback):** Returning from `USB_WRITE` to `RUN` strictly requires observing TinyUSB `USBMSC::onStartStop(..., start=false, load_eject=true)` when you click **Eject `TDONGLE`** / **Safely Remove Hardware** on the host PC. Attempting to reclaim `RUN` before safely ejecting is refused with **`"Safely eject drive on PC first"`** on both the dongle LCD and PWA.
+- **Spare MicroSD & OS Scope:** Always test `USB_WRITE` with a **spare FAT32 microSD card** first. Spike design and observed OS callback telemetry are tracked in `docs/superpowers/specs/usb-write-hardware-spike.md` (Linux safe-eject remains unverified until a Linux host is available).
+
+---
+
+## 13. Gate 4 Hardware Acceptance Matrix (`PENDING — Spare MicroSD Card`)
+
+> Use a **spare FAT32 microSD card** labeled `TDONGLE` with `/.scriptknife-media.json` and `/scripts/` copied from `sd-template/`.
+
+- [ ] **HW-4.1 Host Safe-Eject Enforcement (`PENDING` — Spare Card):** Enter `USB_WRITE` from the PWA, confirm `TDONGLE` mounts Read-Write on Windows, and copy/create a new script in Explorer; attempt **Reclaim Drive & Return to RUN** **without** safely ejecting → confirm firmware refuses and warns `"Safely eject drive on PC first"` on LCD and PWA.
+- [ ] **HW-4.2 Clean Handoff & Rescan (`PENDING` — Spare Card):** Click Windows **Eject `TDONGLE`** / **Safely Remove Hardware**; confirm `onStartStop` telemetry updates to `Safe Eject Observed`, click **Reclaim Drive & Return to RUN**, verify the new script appears in the PWA MicroSD Catalog, and confirm `chkdsk` reports zero FAT errors on read-only `TDONGLE`.
+- [ ] **HW-4.3 Fault Recovery (`PENDING` — Spare Card):** Enter `USB_WRITE`, safely eject on Windows, remove the spare microSD card before clicking **Reclaim Drive & Return to RUN** → confirm firmware enters `SD_FAULT`, keeps USB MSC detached, stays responsive over BLE/LCD without crash-looping, and recovers cleanly to `RUN` via **Retry MicroSD Mount (RUN)** once re-inserted.
