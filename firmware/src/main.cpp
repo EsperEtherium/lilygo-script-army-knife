@@ -40,6 +40,10 @@ class UsbHidKeyboardSink : public HidSink {
  public:
   void begin() { keyboard_.begin(); }
 
+  bool isReady() const override {
+    return static_cast<bool>(USB) && tud_hid_n_ready(0);
+  }
+
   void writeChar(char c) override {
     const unsigned char uch = static_cast<unsigned char>(c);
     if (uch < 0x20U || uch > 0x7EU) {
@@ -455,6 +459,11 @@ void setup() {
   const bool sdHealthy = gStorageManager.begin(gModeController);
 
   gUsbHidSink.begin();
+  // Use a dedicated PID distinct from Espressif's 0x1001 ROM JTAG/CDC composite
+  // device so Windows cleanly enumerates both USBMSC (RO) and USBHIDKeyboard.
+  USB.VID(0x303A);
+  USB.PID(0x8153);
+  USB.firmwareVersion(0x0100);
   USB.manufacturerName("LILYGO");
   USB.productName("ScriptKnife");
   USB.begin();

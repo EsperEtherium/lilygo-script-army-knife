@@ -8,6 +8,7 @@
 
 struct HidSink {
   virtual ~HidSink() = default;
+  virtual bool isReady() const { return true; }
   virtual void writeChar(char c) = 0;
   virtual void sendEnter() = 0;
   virtual void sendCombo(uint8_t m1, uint8_t m2, uint8_t key) = 0;
@@ -25,6 +26,7 @@ class HidExecutor {
 
   explicit HidExecutor(HidSink& sink);
 
+  bool isSinkReady() const { return sink_.isReady(); }
   bool startSingleLine(const std::string& text,
                        bool appendEnter,
                        uint16_t keyDelayMs,

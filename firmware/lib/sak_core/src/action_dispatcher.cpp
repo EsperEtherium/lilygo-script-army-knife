@@ -247,6 +247,15 @@ bool ActionDispatcher::updateConfirmButton(bool buttonCurrentlyHeld, uint32_t no
 
   if (!prevConfirmButtonHeld_ && buttonCurrentlyHeld) {
     prevConfirmButtonHeld_ = true;
+    if (!executor_.isSinkReady()) {
+      executor_.abort();
+      stage_ = ActionStage::Error;
+      detail_ = "USB HID not ready";
+      pendingText_.clear();
+      pendingPreview_.clear();
+      queueCurrentEvent();
+      return false;
+    }
     if (!executor_.startSingleLine(pendingText_, false, cfg_.keyDelayMs, nowMs)) {
       executor_.abort();
       stage_ = ActionStage::Error;

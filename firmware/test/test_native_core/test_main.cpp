@@ -201,6 +201,7 @@ void runDecoderStepVector(const char* caseName) {
 
 class RecordingHidSink : public HidSink {
  public:
+  bool isReady() const override { return ready; }
   void writeChar(char c) override { typed.push_back(c); }
   void sendEnter() override { ++enterCount; }
   void sendCombo(uint8_t m1, uint8_t m2, uint8_t key) override {
@@ -214,6 +215,7 @@ class RecordingHidSink : public HidSink {
     uint8_t key;
   };
 
+  bool ready = true;
   std::string typed;
   uint32_t enterCount = 0;
   uint32_t releaseAllCount = 0;
@@ -1167,6 +1169,33 @@ void test_confirm_button_rejects_already_expired_run_before_tick(void) {
                         static_cast<int>(dispatcher.currentStatus().stage));
 }
 
+void test_unready_hid_sink_reports_error_not_sent(void) {
+  RecordingHidSink sink;
+  sink.ready = false;
+  HidExecutor executor(sink);
+  ActionDispatcher dispatcher(executor, defaultAppConfig(), 19);
+
+  std::string runId;
+  std::string err;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("No-USB-Host", 1), 1000, false, runId, err));
+  ActionEvent ev{};
+  TEST_ASSERT_TRUE(dispatcher.tick(1000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton), static_cast<int>(ev.stage));
+
+  // Confirming while USB HID is not enumerated/ready must report Error, never HidReportsSent.
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(true, 1200));
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Error),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_EQUAL_STRING("USB HID not ready", dispatcher.currentStatus().detail.c_str());
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, sink.releaseAllCount);
+
+  TEST_ASSERT_TRUE(dispatcher.tick(1200, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Error), static_cast<int>(ev.stage));
+  TEST_ASSERT_EQUAL_STRING("USB HID not ready", ev.detail.c_str());
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1194,5 +1223,6 @@ int main(int argc, char** argv) {
   RUN_TEST(test_hid_executor_timing_enter_and_abort);
   RUN_TEST(test_mode_controller_try_enter_msc_callback_and_drain);
   RUN_TEST(test_confirm_button_rejects_already_expired_run_before_tick);
+  RUN_TEST(test_unready_hid_sink_reports_error_not_sent);
   return UNITY_END();
 }

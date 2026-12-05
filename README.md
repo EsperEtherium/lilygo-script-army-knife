@@ -102,6 +102,8 @@ Serve-PWA-Local.cmd
 
 Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script binds strictly to `127.0.0.1:8080` and is for desktop local testing only — use Section A above for Android).
 
+> **Windows 10/11 Chrome Web Bluetooth Note:** Windows Chrome does not always pop up an OS passkey dialog when connecting to an unpaired MITM (`DISPLAY_ONLY`) BLE device directly from Web Bluetooth. For first-time pairing on Windows, hold `GPIO0` (`2.5–4.5 s`) on the dongle to open `PAIR WINDOW 60s`, pair `ScriptKnife-XXXX` once in **Windows Settings -> Bluetooth & devices -> Add device -> Bluetooth** using the 6-digit passkey shown on the dongle LCD, and then click **Connect Dongle** in Chrome.
+
 ---
 
 ## 6. `type_test_label`, Delivery Reporting & Abort Safety

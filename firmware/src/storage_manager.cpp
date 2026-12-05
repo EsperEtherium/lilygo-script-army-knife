@@ -173,6 +173,9 @@ bool StorageManager::begin(ModeController& modeCtrl) {
   pdrv_ = 0;
   config_ = defaultAppConfig();
   catalog_.clear();
+  msc_.vendorID("LILYGO");
+  msc_.productID("ScriptKnife RO");
+  msc_.productRevision("1.0");
   msc_.mediaPresent(false);
 
   if (!SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3)) {
