@@ -12,6 +12,7 @@
 #include "action_dispatcher.h"
 #include "app_config.h"
 #include "ble_framing.h"
+#include "command_builder.h"
 #include "file_codec.h"
 #include "hid_executor.h"
 #include "mode_controller.h"
@@ -1507,6 +1508,635 @@ void test_session_command_queue_byte_cap_and_accounting(void) {
   TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.totalBytes()));
 }
 
+namespace {
+
+std::string toLowerAsciiForTest(const std::string& s) {
+  std::string out = s;
+  for (char& ch : out) {
+    ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+std::string decodeUtf16LeBase64Ascii(const std::string& b64) {
+  std::string raw;
+  std::string errCode;
+  std::string errMsg;
+  TEST_ASSERT_TRUE_MESSAGE(
+      base64DecodeBounded(b64, 16384, raw, errCode, errMsg), errMsg.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(raw.size() % 2U));
+  std::string ascii;
+  ascii.reserve(raw.size() / 2U);
+  for (size_t i = 0; i < raw.size(); i += 2U) {
+    TEST_ASSERT_EQUAL_UINT8(0, static_cast<uint8_t>(raw[i + 1U]));
+    ascii.push_back(raw[i]);
+  }
+  return ascii;
+}
+
+uint32_t countCombos(const RecordingHidSink& sink, uint8_t m1, uint8_t m2, uint8_t key) {
+  uint32_t count = 0;
+  for (const auto& c : sink.combos) {
+    if (c.m1 == m1 && c.m2 == m2 && c.key == key) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
+void test_command_builder_win_ps1_marker_and_no_bypass(void) {
+  AppConfig cfg = defaultAppConfig();
+  ScriptEntry entry = makeDefaultScriptEntry("win-net-diag.ps1", 1024);
+  entry.admin = true;
+  entry.keepOpen = true;
+  // autoApproveUac must default to false even when admin == true.
+  TEST_ASSERT_FALSE(entry.autoApproveUac);
+
+  ScriptParam shareParam{};
+  shareParam.name = "SharePath";
+  shareParam.required = true;
+  ScriptParam optParam{};
+  optParam.name = "OptionalNote";
+  optParam.required = false;
+  entry.params = {shareParam, optParam};
+
+  BuiltCommand built{};
+  std::string err;
+  const std::vector<std::pair<std::string, std::string>> params = {
+      {"SharePath", R"(C:\Corp's Share)"},
+      {"OptionalNote", ""},
+  };
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(entry,
+                            cfg,
+                            params,
+                            "",
+                            true,
+                            false,
+                            TransportOrigin::BleSingleSession,
+                            built,
+                            err),
+      err.c_str());
+
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ShellOpenMode::RunDialog),
+                        static_cast<int>(built.openShell));
+  TEST_ASSERT_TRUE(built.windowsTwoStageCmd);
+  TEST_ASSERT_TRUE(built.requestElevationPrompt);
+  TEST_ASSERT_FALSE(built.autoApproveUac);
+  TEST_ASSERT_TRUE(built.appendEnter);
+  TEST_ASSERT_FALSE(built.allowMultiline);
+
+  const std::string prefix = "powershell -NoLogo -NoProfile -NoExit -EncodedCommand ";
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(built.payloadToType.find(prefix)));
+  const std::string b64 = built.payloadToType.substr(prefix.size());
+  const std::string decodedPs = decodeUtf16LeBase64Ascii(b64);
+
+  // Must check both volume label and .scriptknife-media.json marker + exact single match.
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find("TDONGLE"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find(".scriptknife-media.json"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find("lilygo-script-army-knife"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find("$m.Count -ne 1"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find(R"(scripts\win-net-diag.ps1)"));
+
+  // Single quote escaped as doubled single quote; empty optional param omitted.
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find(R"(-SharePath 'C:\Corp''s Share')"));
+  TEST_ASSERT_EQUAL(std::string::npos, decodedPs.find("-OptionalNote"));
+
+  // ZERO ExecutionPolicy or Bypass anywhere in outer command or decoded script.
+  const std::string outerLower = toLowerAsciiForTest(built.payloadToType);
+  const std::string decodedLower = toLowerAsciiForTest(decodedPs);
+  TEST_ASSERT_EQUAL(std::string::npos, outerLower.find("executionpolicy"));
+  TEST_ASSERT_EQUAL(std::string::npos, outerLower.find("bypass"));
+  TEST_ASSERT_EQUAL(std::string::npos, decodedLower.find("executionpolicy"));
+  TEST_ASSERT_EQUAL(std::string::npos, decodedLower.find("bypass"));
+
+  // Unknown parameter rejected.
+  TEST_ASSERT_FALSE(buildExecutionCommand(entry,
+                                          cfg,
+                                          {{"SharePath", "ok"}, {"ExtraFlag", "evil"}},
+                                          "",
+                                          true,
+                                          false,
+                                          TransportOrigin::BleSingleSession,
+                                          built,
+                                          err));
+  TEST_ASSERT_FALSE(err.empty());
+
+  // Missing required parameter rejected.
+  TEST_ASSERT_FALSE(buildExecutionCommand(entry,
+                                          cfg,
+                                          {},
+                                          "",
+                                          true,
+                                          false,
+                                          TransportOrigin::BleSingleSession,
+                                          built,
+                                          err));
+  TEST_ASSERT_FALSE(err.empty());
+
+  // Execute the built admin script with autoApproveUac=false -> emits 0 Alt+Y.
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  cfg.keyDelayMs = 2;
+  cfg.shellDelayMs = 100;
+  cfg.cmdReadyDelayMs = 100;
+  TEST_ASSERT_TRUE(buildExecutionCommand(entry,
+                                         cfg,
+                                         params,
+                                         "",
+                                         true,
+                                         false,
+                                         TransportOrigin::BleSingleSession,
+                                         built,
+                                         err));
+  TEST_ASSERT_TRUE(executor.startBuiltCommand(built, cfg, 1000));
+  bool finished = false;
+  for (uint32_t t = 1000; t <= 10000; t += 2) {
+    if (executor.tick(t) == HidExecutor::TickResult::Completed) {
+      finished = true;
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(finished);
+  TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_GUI, 0, 'r'));
+  TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_CTRL, SAK_KEY_LEFT_SHIFT, SAK_KEY_RETURN));
+  TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+}
+
+void test_command_builder_win_bat_rejects_metacharacters(void) {
+  AppConfig cfg = defaultAppConfig();
+  ScriptEntry entry = makeDefaultScriptEntry("collect-logs.bat", 512);
+  ScriptParam outDir{};
+  outDir.name = "OUT_DIR";
+  outDir.required = true;
+  entry.params = {outDir};
+
+  const char* badValues[] = {
+      "foo&calc",
+      "%PATH%",
+      "a|b",
+      "a\"b",
+      "!var!",
+      "a^b",
+      "a>b",
+      "a<b",
+      "line1\nline2",
+  };
+  BuiltCommand built{};
+  std::string err;
+  for (const char* bad : badValues) {
+    TEST_ASSERT_FALSE_MESSAGE(
+        buildExecutionCommand(entry,
+                              cfg,
+                              {{"OUT_DIR", bad}},
+                              "",
+                              true,
+                              false,
+                              TransportOrigin::BleSingleSession,
+                              built,
+                              err),
+        bad);
+    TEST_ASSERT_FALSE(err.empty());
+  }
+
+  // Safe alphanumeric/path value succeeds and produces hardened cmd + PS locator.
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(entry,
+                            cfg,
+                            {{"OUT_DIR", R"(C:\Temp\diag_01)"}},
+                            "",
+                            true,
+                            false,
+                            TransportOrigin::BleSingleSession,
+                            built,
+                            err),
+      err.c_str());
+
+  TEST_ASSERT_TRUE(built.windowsTwoStageCmd);
+  TEST_ASSERT_FALSE(built.autoApproveUac);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+                        built.payloadToType.find(R"(set "OUT_DIR=C:\Temp\diag_01" & )"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+                        built.payloadToType.find(R"(for /f "usebackq delims=" %D in (`powershell -NoLogo -NoProfile -EncodedCommand )"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+                        built.payloadToType.find(R"(call "%Dscripts\collect-logs.bat")"));
+
+  const std::string markerToken = "-EncodedCommand ";
+  const size_t b64Start = built.payloadToType.find(markerToken) + markerToken.size();
+  const size_t b64End = built.payloadToType.find('`', b64Start);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, b64End);
+  const std::string decodedLocator =
+      decodeUtf16LeBase64Ascii(built.payloadToType.substr(b64Start, b64End - b64Start));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedLocator.find(".scriptknife-media.json"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedLocator.find("$m.Count -ne 1"));
+  TEST_ASSERT_EQUAL(std::string::npos, toLowerAsciiForTest(decodedLocator).find("bypass"));
+  TEST_ASSERT_EQUAL(std::string::npos, toLowerAsciiForTest(decodedLocator).find("executionpolicy"));
+}
+
+void test_command_builder_linux_hid_b64_mktemp_and_limit(void) {
+  AppConfig cfg = defaultAppConfig();
+  ScriptEntry entry = makeDefaultScriptEntry("linux-net-diag.sh", 128);
+  ScriptParam hostParam{};
+  hostParam.name = "TARGET_HOST";
+  hostParam.required = true;
+  entry.params = {hostParam};
+
+  const std::string scriptBody = "#!/bin/sh\necho \"$TARGET_HOST\"\n";
+  BuiltCommand built{};
+  std::string err;
+
+  // Non-admin Linux script
+  entry.admin = false;
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(entry,
+                            cfg,
+                            {{"TARGET_HOST", "O'Brien-box"}},
+                            scriptBody,
+                            true,
+                            false,
+                            TransportOrigin::BleSingleSession,
+                            built,
+                            err),
+      err.c_str());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ShellOpenMode::TerminalShortcut),
+                        static_cast<int>(built.openShell));
+  TEST_ASSERT_FALSE(built.windowsTwoStageCmd);
+  TEST_ASSERT_FALSE(built.autoApproveUac);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, built.payloadToType.find("f=$(mktemp)"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, built.payloadToType.find("trap 'rm -f \"$f\"' EXIT"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, built.payloadToType.find("chmod 700 \"$f\""));
+  TEST_ASSERT_EQUAL(std::string::npos, built.payloadToType.find("/tmp/sak_run.sh"));
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+                        built.payloadToType.find("TARGET_HOST='O'\\''Brien-box' \"$f\""));
+  TEST_ASSERT_EQUAL(std::string::npos, built.payloadToType.find("sudo "));
+
+  // Admin Linux script includes sudo prefix
+  entry.admin = true;
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(entry,
+                            cfg,
+                            {{"TARGET_HOST", "srv01"}},
+                            scriptBody,
+                            true,
+                            false,
+                            TransportOrigin::BleSingleSession,
+                            built,
+                            err),
+      err.c_str());
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+                        built.payloadToType.find("TARGET_HOST='srv01' sudo \"$f\""));
+
+  // Exact 4096-byte script succeeds; 4097-byte script rejected.
+  const std::string script4096(MAX_HID_B64_SCRIPT_BYTES, 'a');
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(entry,
+                            cfg,
+                            {{"TARGET_HOST", "srv01"}},
+                            script4096,
+                            true,
+                            false,
+                            TransportOrigin::BleSingleSession,
+                            built,
+                            err),
+      err.c_str());
+
+  const std::string script4097(MAX_HID_B64_SCRIPT_BYTES + 1U, 'a');
+  TEST_ASSERT_FALSE(buildExecutionCommand(entry,
+                                          cfg,
+                                          {{"TARGET_HOST", "srv01"}},
+                                          script4097,
+                                          true,
+                                          false,
+                                          TransportOrigin::BleSingleSession,
+                                          built,
+                                          err));
+  TEST_ASSERT_FALSE(err.empty());
+}
+
+void test_multiline_normalization_and_trailing_newline_safety(void) {
+  BuiltCommand built{};
+  std::string err;
+
+  // Default allowMultiline=false rejects embedded or trailing newline.
+  TEST_ASSERT_FALSE(buildQuickTypeCommand("echo hi\n", false, false, built, err));
+  TEST_ASSERT_FALSE(buildQuickTypeCommand("echo hi\r\n", false, false, built, err));
+  TEST_ASSERT_FALSE(buildQuickTypeCommand("a\nb", false, false, built, err));
+
+  // allowMultiline=true, appendEnter=false strips trailing newlines so line2 is NOT submitted.
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildQuickTypeCommand("line1\nline2\n", false, true, built, err), err.c_str());
+  TEST_ASSERT_EQUAL_STRING("line1\nline2", built.payloadToType.c_str());
+
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.keyDelayMs = 2;
+  cfg.lineDelayMs = 10;
+
+  TEST_ASSERT_TRUE(executor.startBuiltCommand(built, cfg, 100));
+  bool done = false;
+  for (uint32_t t = 100; t <= 1000; t += 2) {
+    if (executor.tick(t) == HidExecutor::TickResult::Completed) {
+      done = true;
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(done);
+  TEST_ASSERT_EQUAL_STRING("line1line2", sink.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(1, sink.enterCount);
+
+  // CRLF with multiple trailing newlines still yields exact enterCount == 1 when appendEnter=false.
+  RecordingHidSink sinkCrlf;
+  HidExecutor execCrlf(sinkCrlf);
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildQuickTypeCommand("line1\r\nline2\r\n\r\n", false, true, built, err), err.c_str());
+  TEST_ASSERT_EQUAL_STRING("line1\nline2", built.payloadToType.c_str());
+  TEST_ASSERT_TRUE(execCrlf.startBuiltCommand(built, cfg, 100));
+  done = false;
+  for (uint32_t t = 100; t <= 1000; t += 2) {
+    if (execCrlf.tick(t) == HidExecutor::TickResult::Completed) {
+      done = true;
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(done);
+  TEST_ASSERT_EQUAL_UINT32(1, sinkCrlf.enterCount);
+
+  // allowMultiline=true, appendEnter=true yields exact enterCount == 2.
+  RecordingHidSink sinkEnter;
+  HidExecutor execEnter(sinkEnter);
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildQuickTypeCommand("line1\nline2\n", true, true, built, err), err.c_str());
+  TEST_ASSERT_TRUE(execEnter.startBuiltCommand(built, cfg, 100));
+  done = false;
+  for (uint32_t t = 100; t <= 1000; t += 2) {
+    if (execEnter.tick(t) == HidExecutor::TickResult::Completed) {
+      done = true;
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(done);
+  TEST_ASSERT_EQUAL_STRING("line1line2", sinkEnter.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(2, sinkEnter.enterCount);
+
+  // Only-newlines input is rejected cleanly.
+  TEST_ASSERT_FALSE(buildQuickTypeCommand("\r\n\n", false, true, built, err));
+}
+
+void test_opt_in_auto_uac_flow_single_attempt_and_separate_reporting(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.requireConfirmTap = false;  // Even with global confirm disabled...
+  cfg.keyDelayMs = 2;
+  cfg.shellDelayMs = 100;
+  cfg.uacDelayMs = 500;
+  cfg.cmdReadyDelayMs = 150;
+  ActionDispatcher dispatcher(executor, cfg, 77);
+
+  ScriptEntry entry = makeDefaultScriptEntry("admin-fix.ps1", 512);
+  entry.name = "Admin Fix";
+  entry.admin = true;
+  entry.autoApproveUac = true;
+  entry.confirmButton = false;  // ...and sidecar confirm disabled, auto-UAC MUST still require button!
+
+  ActionRequest req{};
+  req.actionId = "run_catalog_script";
+  req.sessionId = 5;
+  req.origin = TransportOrigin::BleSingleSession;
+  req.appendEnter = true;
+
+  std::string runId;
+  std::string err;
+  // Submit while button is already held -> must require release then fresh press.
+  TEST_ASSERT_TRUE_MESSAGE(
+      dispatcher.submitCatalogScript(entry, "", req, 1000, true, runId, err), err.c_str());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_TRUE(dispatcher.currentStatus().includesAutoUac);
+  TEST_ASSERT_EQUAL_STRING("Admin Fix", dispatcher.pendingPreview().c_str());
+
+  ActionEvent ev{};
+  TEST_ASSERT_TRUE(dispatcher.tick(1000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton), static_cast<int>(ev.stage));
+  TEST_ASSERT_TRUE(ev.includesAutoUac);
+
+  // Held button does not confirm.
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(true, 1050));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  // Release clears latch, then fresh press confirms.
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(false, 1100));
+  TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 1150));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::DeliveringShell),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+
+  std::vector<ActionStage> observedStages;
+  for (uint32_t t = 1150; t <= 12000; t += 2) {
+    if (dispatcher.tick(t, ev)) {
+      if (observedStages.empty() || observedStages.back() != ev.stage) {
+        observedStages.push_back(ev.stage);
+      }
+      if (ev.stage == ActionStage::HidReportsSent) {
+        break;
+      }
+    }
+  }
+
+  // Exact stage sequence: DeliveringShell -> ApprovalKeystrokeSent -> Typing -> HidReportsSent.
+  TEST_ASSERT_EQUAL_UINT32(4, static_cast<uint32_t>(observedStages.size()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::DeliveringShell),
+                        static_cast<int>(observedStages[0]));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::ApprovalKeystrokeSent),
+                        static_cast<int>(observedStages[1]));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Typing),
+                        static_cast<int>(observedStages[2]));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::HidReportsSent),
+                        static_cast<int>(observedStages[3]));
+
+  // Verify exact combo sequence: Win+R, Ctrl+Shift+Enter, and EXACTLY ONE Alt+Y (never retried).
+  TEST_ASSERT_EQUAL_UINT32(3, static_cast<uint32_t>(sink.combos.size()));
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_GUI, sink.combos[0].m1);
+  TEST_ASSERT_EQUAL_UINT8('r', sink.combos[0].key);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_CTRL, sink.combos[1].m1);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_SHIFT, sink.combos[1].m2);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_RETURN, sink.combos[1].key);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_ALT, sink.combos[2].m1);
+  TEST_ASSERT_EQUAL_UINT8(0, sink.combos[2].m2);
+  TEST_ASSERT_EQUAL_UINT8('y', sink.combos[2].key);
+  TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+
+  // Typed stream begins with "cmd" followed by powershell -NoLogo -NoProfile ...
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(sink.typed.find("cmdpowershell -NoLogo -NoProfile ")));
+  TEST_ASSERT_EQUAL_UINT32(1, sink.enterCount);
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+}
+
+void test_opt_in_auto_uac_abort_and_disconnect_cancels_unsent_alt_y(void) {
+  AppConfig cfg = defaultAppConfig();
+  cfg.keyDelayMs = 2;
+  cfg.shellDelayMs = 100;
+  cfg.uacDelayMs = 500;
+  cfg.cmdReadyDelayMs = 150;
+
+  ScriptEntry entry = makeDefaultScriptEntry("admin-abort.ps1", 512);
+  entry.admin = true;
+  entry.autoApproveUac = true;
+
+  ActionRequest req{};
+  req.actionId = "run_catalog_script";
+  req.sessionId = 9;
+  req.origin = TransportOrigin::BleSingleSession;
+  req.appendEnter = true;
+
+  // Part A: Physical abort during uacDelayMs (after Ctrl+Shift+Enter, before Alt+Y is due).
+  {
+    RecordingHidSink sink;
+    HidExecutor executor(sink);
+    ActionDispatcher dispatcher(executor, cfg, 12);
+
+    std::string runId;
+    std::string err;
+    TEST_ASSERT_TRUE(dispatcher.submitCatalogScript(entry, "", req, 1000, false, runId, err));
+    TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 1050));
+
+    ActionEvent ev{};
+    // Tick until Ctrl+Shift+Enter has fired, then advance halfway through uacDelayMs (500ms).
+    for (uint32_t t = 1050; t <= 1350; t += 2) {
+      dispatcher.tick(t, ev);
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_CTRL, SAK_KEY_LEFT_SHIFT, SAK_KEY_RETURN));
+    TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+
+    const uint32_t relBefore = sink.releaseAllCount;
+    TEST_ASSERT_TRUE(dispatcher.abortRun("", "Aborted by physical button"));
+    TEST_ASSERT_GREATER_THAN_UINT32(relBefore, sink.releaseAllCount);
+    TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+    TEST_ASSERT_TRUE(dispatcher.tick(1352, ev));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+
+    // Advance well past uacDelayMs -> zero Alt+Y and no replay!
+    for (uint32_t t = 1360; t <= 3000; t += 10) {
+      TEST_ASSERT_FALSE(dispatcher.tick(t, ev));
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+    TEST_ASSERT_EQUAL_STRING("cmd", sink.typed.c_str());
+  }
+
+  // Part B: BLE session disconnect during uacDelayMs cancels unsent Alt+Y cleanly.
+  {
+    RecordingHidSink sink;
+    HidExecutor executor(sink);
+    ActionDispatcher dispatcher(executor, cfg, 13);
+
+    std::string runId;
+    std::string err;
+    TEST_ASSERT_TRUE(dispatcher.submitCatalogScript(entry, "", req, 2000, false, runId, err));
+    TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 2050));
+
+    ActionEvent ev{};
+    for (uint32_t t = 2050; t <= 2350; t += 2) {
+      dispatcher.tick(t, ev);
+    }
+    TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_CTRL, SAK_KEY_LEFT_SHIFT, SAK_KEY_RETURN));
+    TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+
+    const uint32_t relBefore = sink.releaseAllCount;
+    dispatcher.onSessionDisconnected(9);
+    TEST_ASSERT_GREATER_THAN_UINT32(relBefore, sink.releaseAllCount);
+    TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+    TEST_ASSERT_TRUE(dispatcher.tick(2352, ev));
+    TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+
+    for (uint32_t t = 2360; t <= 4000; t += 10) {
+      TEST_ASSERT_FALSE(dispatcher.tick(t, ev));
+    }
+    TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+    TEST_ASSERT_EQUAL_STRING("cmd", sink.typed.c_str());
+  }
+}
+
+void test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.requireConfirmTap = false;
+  cfg.keyDelayMs = 2;
+  ActionDispatcher dispatcher(executor, cfg, 19);
+
+  std::string runId;
+  std::string err;
+
+  // 1. quick_type never has auto-UAC and emits 0 Alt+Y.
+  ActionRequest qtReq{};
+  qtReq.actionId = "quick_type";
+  qtReq.sessionId = 1;
+  qtReq.params = {{"text", "hello world"}};
+  qtReq.appendEnter = false;
+  qtReq.allowMultiline = false;
+  TEST_ASSERT_TRUE_MESSAGE(dispatcher.submitAction(qtReq, 100, false, runId, err), err.c_str());
+  TEST_ASSERT_FALSE(dispatcher.currentStatus().includesAutoUac);
+  ActionEvent ev{};
+  for (uint32_t t = 100; t <= 1000; t += 2) {
+    if (dispatcher.tick(t, ev) && ev.stage == ActionStage::HidReportsSent) {
+      break;
+    }
+  }
+  TEST_ASSERT_EQUAL_STRING("hello world", sink.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+
+  // 2. Non-admin Windows script with autoApproveUac=true rejected.
+  ScriptEntry nonAdminWin = makeDefaultScriptEntry("user-task.ps1", 256);
+  nonAdminWin.admin = false;
+  nonAdminWin.autoApproveUac = true;
+  ActionRequest catReq{};
+  catReq.actionId = "run_catalog_script";
+  catReq.sessionId = 1;
+  catReq.origin = TransportOrigin::BleSingleSession;
+  TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(nonAdminWin, "", catReq, 2000, false, runId, err));
+  TEST_ASSERT_FALSE(err.empty());
+
+  // 3. Linux admin script with autoApproveUac=true rejected.
+  ScriptEntry linuxAdmin = makeDefaultScriptEntry("linux-admin.sh", 256);
+  linuxAdmin.admin = true;
+  linuxAdmin.autoApproveUac = true;
+  TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(
+      linuxAdmin, "#!/bin/sh\nid\n", catReq, 2000, false, runId, err));
+  TEST_ASSERT_FALSE(err.empty());
+
+  // 4. Windows admin script with autoApproveUac=true rejected on TransportOrigin::MqttGroup.
+  ScriptEntry winAdminAuto = makeDefaultScriptEntry("win-admin.ps1", 256);
+  winAdminAuto.admin = true;
+  winAdminAuto.autoApproveUac = true;
+  ActionRequest mqttGroupReq = catReq;
+  mqttGroupReq.origin = TransportOrigin::MqttGroup;
+  TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(
+      winAdminAuto, "", mqttGroupReq, 2000, false, runId, err));
+  TEST_ASSERT_FALSE(err.empty());
+
+  // 5. Windows admin script with ActiveWindow or HidRaw rejects autoApproveUac=true.
+  ScriptEntry winActiveWin = winAdminAuto;
+  winActiveWin.openShell = ShellOpenMode::ActiveWindow;
+  TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(
+      winActiveWin, "", catReq, 2000, false, runId, err));
+
+  ScriptEntry winRaw = makeDefaultScriptEntry("note.txt", 128);
+  winRaw.os = TargetOs::Windows;
+  winRaw.admin = true;
+  winRaw.autoApproveUac = true;
+  TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(winRaw, "hello", catReq, 2000, false, runId, err));
+
+  // 6. Standalone send_uac_yes is always rejected.
+  ActionRequest uacReq{};
+  uacReq.actionId = "send_uac_yes";
+  uacReq.sessionId = 1;
+  TEST_ASSERT_FALSE(dispatcher.submitAction(uacReq, 2000, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(winAdminAuto, "", uacReq, 2000, false, runId, err));
+  TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1542,5 +2172,12 @@ int main(int argc, char** argv) {
   RUN_TEST(test_negotiated_chunk_bytes_clamping);
   RUN_TEST(test_ble_tx_pacer_streaming_large_response_20b);
   RUN_TEST(test_session_command_queue_byte_cap_and_accounting);
+  RUN_TEST(test_command_builder_win_ps1_marker_and_no_bypass);
+  RUN_TEST(test_command_builder_win_bat_rejects_metacharacters);
+  RUN_TEST(test_command_builder_linux_hid_b64_mktemp_and_limit);
+  RUN_TEST(test_multiline_normalization_and_trailing_newline_safety);
+  RUN_TEST(test_opt_in_auto_uac_flow_single_attempt_and_separate_reporting);
+  RUN_TEST(test_opt_in_auto_uac_abort_and_disconnect_cancels_unsent_alt_y);
+  RUN_TEST(test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group);
   return UNITY_END();
 }

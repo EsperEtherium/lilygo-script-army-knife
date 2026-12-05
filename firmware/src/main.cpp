@@ -15,6 +15,7 @@
 #include "ble_framing.h"
 #include "ble_service.h"
 #include "board_pins.h"
+#include "command_builder.h"
 #include "display_ui.h"
 #include "file_codec.h"
 #include "hid_executor.h"
@@ -37,6 +38,12 @@ namespace {
 constexpr uint32_t kTerminalOverlayDurationMs = 2500;
 constexpr uint32_t kPairingWindowDurationMs = 60000;
 constexpr size_t kMaxBleDeviceNameLen = 29;
+
+static_assert(SAK_KEY_LEFT_CTRL == KEY_LEFT_CTRL, "SAK_KEY_LEFT_CTRL mismatch");
+static_assert(SAK_KEY_LEFT_SHIFT == KEY_LEFT_SHIFT, "SAK_KEY_LEFT_SHIFT mismatch");
+static_assert(SAK_KEY_LEFT_ALT == KEY_LEFT_ALT, "SAK_KEY_LEFT_ALT mismatch");
+static_assert(SAK_KEY_LEFT_GUI == KEY_LEFT_GUI, "SAK_KEY_LEFT_GUI mismatch");
+static_assert(SAK_KEY_RETURN == KEY_RETURN, "SAK_KEY_RETURN mismatch");
 
 class UsbHidKeyboardSink : public HidSink {
  public:
@@ -66,6 +73,7 @@ class UsbHidKeyboardSink : public HidSink {
     if (key != 0U) {
       keyboard_.press(key);
     }
+    delay(15);
     keyboard_.releaseAll();
   }
 
@@ -626,18 +634,89 @@ std::string handleSubmitAction(uint32_t cmdId,
     }
   }
 
+  if (actionId != "type_test_label" &&
+      actionId != "quick_type" &&
+      actionId != "run_catalog_script") {
+    return makeErrorResponseJson(
+        cmdId, "UNSUPPORTED_ACTION", "Action not allowlisted: " + actionId);
+  }
+
   const bool wasBusy = gDispatcher->hasActiveRun();
   std::string runId;
   std::string err;
-  if (!gDispatcher->submitAction(actionReq, nowMs, gStatusIo.isButtonHeld(), runId, err)) {
+  bool submitted = false;
+
+  if (actionId == "run_catalog_script") {
+    if (curState != DeviceMode::Run || !gStorageManager.sdHealthy()) {
+      return makeErrorResponseJson(
+          cmdId, "SD_UNAVAILABLE", "microSD unavailable (" + gStorageManager.sdStatusText() + ")");
+    }
+
+    std::string filename;
+    const JsonVariantConst filenameVar = paramsObj["filename"];
+    if (!filenameVar.isNull()) {
+      if (!filenameVar.is<const char*>()) {
+        return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Field 'filename' must be a string");
+      }
+      filename = filenameVar.as<std::string>();
+    } else {
+      for (auto it = actionReq.params.begin(); it != actionReq.params.end(); ++it) {
+        if (it->first == "filename") {
+          filename = it->second;
+          actionReq.params.erase(it);
+          break;
+        }
+      }
+    }
+
+    if (filename.empty()) {
+      return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing string 'filename'");
+    }
+
+    const ScriptEntry* matchedEntry = nullptr;
+    for (const ScriptEntry& entry : gStorageManager.catalog()) {
+      if (entry.filename == filename) {
+        matchedEntry = &entry;
+        break;
+      }
+    }
+    if (matchedEntry == nullptr) {
+      return makeErrorResponseJson(
+          cmdId, "FILE_NOT_FOUND", "Script not found in catalog: " + filename);
+    }
+
+    std::string scriptContent;
+    if (matchedEntry->mode == ExecMode::HidRaw || matchedEntry->mode == ExecMode::HidB64) {
+      std::string readErrCode;
+      std::string readErrMsg;
+      if (!gStorageManager.readEditableFile(
+              "/scripts/" + matchedEntry->filename, scriptContent, readErrCode, readErrMsg)) {
+        return makeErrorResponseJson(cmdId, readErrCode.c_str(), readErrMsg);
+      }
+    }
+
+    submitted = gDispatcher->submitCatalogScript(
+        *matchedEntry, scriptContent, actionReq, nowMs, gStatusIo.isButtonHeld(), runId, err);
+  } else {
+    if (actionId == "quick_type" && actionReq.params.empty() && paramsObj["text"].is<const char*>()) {
+      actionReq.params.emplace_back("text", paramsObj["text"].as<std::string>());
+    }
+    submitted = gDispatcher->submitAction(
+        actionReq, nowMs, gStatusIo.isButtonHeld(), runId, err);
+  }
+
+  if (!submitted) {
     const char* errCode =
         wasBusy ? "BUSY"
-                : (actionId != "type_test_label" ? "UNSUPPORTED_ACTION" : "INVALID_PARAMS");
+                : (err == "USB HID not ready" ? "HID_NOT_READY" : "INVALID_PARAMS");
     return makeErrorResponseJson(cmdId, errCode, err);
   }
 
+  const ActionEvent cur = gDispatcher->currentStatus();
   gStatusIo.resetIdleGesture();
-  gAwaitingButtonStartedMs = nowMs;
+  if (cur.stage == ActionStage::AwaitingButton) {
+    gAwaitingButtonStartedMs = nowMs;
+  }
   gHasTerminalOverlay = false;
 
   JsonDocument doc;
@@ -646,8 +725,8 @@ std::string handleSubmitAction(uint32_t cmdId,
   JsonObject data = doc["data"].to<JsonObject>();
   data["runId"] = runId;
   data["actionId"] = actionId;
-  data["stage"] = actionStageToString(ActionStage::AwaitingButton);
-  data["includesAutoUac"] = false;
+  data["stage"] = actionStageToString(cur.stage);
+  data["includesAutoUac"] = cur.includesAutoUac;
 
   std::string out;
   serializeJson(doc, out);

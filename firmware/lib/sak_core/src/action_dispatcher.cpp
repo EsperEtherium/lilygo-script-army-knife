@@ -52,6 +52,22 @@ bool validateTestLabel(const std::string& label, std::string& outErr) {
   return true;
 }
 
+std::string makeSingleLinePreview(const std::string& text, size_t maxChars = 64U) {
+  std::string out;
+  out.reserve(std::min(text.size(), maxChars));
+  for (char ch : text) {
+    if (out.size() >= maxChars) {
+      break;
+    }
+    if (ch == '\n' || ch == '\r') {
+      out.push_back(' ');
+    } else {
+      out.push_back(ch);
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
 const char* actionStageToString(ActionStage stage) {
@@ -161,8 +177,15 @@ ActionEvent ActionDispatcher::currentStatus() const {
 }
 
 void ActionDispatcher::queueCurrentEvent() {
-  pendingEvent_ = currentStatus();
-  hasPendingEvent_ = true;
+  const ActionEvent ev = currentStatus();
+  if (!eventQueue_.empty() &&
+      eventQueue_.back().stage == ActionStage::Typing &&
+      ev.stage == ActionStage::Typing &&
+      eventQueue_.back().runId == ev.runId) {
+    eventQueue_.back() = ev;
+    return;
+  }
+  eventQueue_.push_back(ev);
 }
 
 bool ActionDispatcher::isConfirmTimedOut(uint32_t nowMs) const {
@@ -173,11 +196,70 @@ void ActionDispatcher::cancelActiveRun(const std::string& reason) {
   executor_.abort();
   stage_ = ActionStage::Aborted;
   detail_ = reason.empty() ? "Aborted" : reason;
-  pendingText_.clear();
+  hasPendingCommand_ = false;
+  pendingCommand_ = BuiltCommand{};
   pendingPreview_.clear();
   requireReleaseBeforeConfirm_ = false;
   prevConfirmButtonHeld_ = false;
+  eventQueue_.clear();
   queueCurrentEvent();
+}
+
+bool ActionDispatcher::beginBuiltCommandRun(const ActionRequest& req,
+                                            BuiltCommand&& built,
+                                            const std::string& preview,
+                                            bool needConfirm,
+                                            uint32_t nowMs,
+                                            bool buttonCurrentlyHeld,
+                                            std::string& outRunId,
+                                            std::string& outErr) {
+  if (!needConfirm) {
+    if (!executor_.isSinkReady()) {
+      outErr = "USB HID not ready";
+      return false;
+    }
+    if (!executor_.startBuiltCommand(built, cfg_, nowMs)) {
+      outErr = "Failed to start HID executor";
+      return false;
+    }
+  }
+
+  ++runSeq_;
+  runId_ = std::to_string(bootNonce_) + "-" + std::to_string(runSeq_);
+  activeSessionId_ = req.sessionId;
+  actionId_ = req.actionId;
+  percent_ = 0;
+  includesAutoUac_ = built.autoApproveUac;
+  pendingPreview_ = preview;
+  eventQueue_.clear();
+
+  if (needConfirm) {
+    stage_ = ActionStage::AwaitingButton;
+    detail_ = built.autoApproveUac
+                  ? "Awaiting physical button (auto-UAC)"
+                  : "Awaiting physical button confirmation";
+    pendingCommand_ = std::move(built);
+    hasPendingCommand_ = true;
+    awaitingStartedMs_ = nowMs;
+    requireReleaseBeforeConfirm_ = buttonCurrentlyHeld;
+    prevConfirmButtonHeld_ = buttonCurrentlyHeld;
+  } else {
+    hasPendingCommand_ = false;
+    pendingCommand_ = BuiltCommand{};
+    requireReleaseBeforeConfirm_ = false;
+    prevConfirmButtonHeld_ = false;
+    if (executor_.isDeliveringShell()) {
+      stage_ = ActionStage::DeliveringShell;
+      detail_ = "Opening shell";
+    } else {
+      stage_ = ActionStage::Typing;
+      detail_ = "Typing";
+    }
+  }
+
+  outRunId = runId_;
+  queueCurrentEvent();
+  return true;
 }
 
 bool ActionDispatcher::submitAction(const ActionRequest& req,
@@ -193,51 +275,125 @@ bool ActionDispatcher::submitAction(const ActionRequest& req,
     return false;
   }
 
-  if (req.actionId != "type_test_label") {
-    outErr = "Action not allowlisted in Milestone 1: " + req.actionId;
+  if (req.actionId == "send_uac_yes") {
+    outErr = "Standalone UAC approval is not supported";
     return false;
   }
 
-  if (req.appendEnter) {
-    outErr = "type_test_label does not allow appendEnter in Milestone 1";
-    return false;
+  if (req.actionId == "type_test_label") {
+    if (req.appendEnter) {
+      outErr = "type_test_label does not allow appendEnter";
+      return false;
+    }
+    if (req.allowMultiline) {
+      outErr = "type_test_label does not allow multiline input";
+      return false;
+    }
+
+    std::string label;
+    const ParamLookupResult labelLookup = findUniqueParam(req.params, "label", label);
+    if (labelLookup == ParamLookupResult::Missing) {
+      outErr = "Missing required parameter: label";
+      return false;
+    }
+    if (labelLookup == ParamLookupResult::Duplicate) {
+      outErr = "Duplicate parameter: label";
+      return false;
+    }
+    if (!validateTestLabel(label, outErr)) {
+      return false;
+    }
+
+    BuiltCommand built{};
+    built.openShell = ShellOpenMode::ActiveWindow;
+    built.windowsTwoStageCmd = false;
+    built.requestElevationPrompt = false;
+    built.autoApproveUac = false;
+    built.payloadToType = label;
+    built.appendEnter = false;
+    built.allowMultiline = false;
+
+    return beginBuiltCommandRun(
+        req, std::move(built), label, true, nowMs, buttonCurrentlyHeld, outRunId, outErr);
   }
-  if (req.allowMultiline) {
-    outErr = "type_test_label does not allow multiline input";
+
+  if (req.actionId == "quick_type") {
+    for (const auto& kv : req.params) {
+      if (kv.first != "text") {
+        outErr = "Unsupported parameter for quick_type: " + kv.first;
+        return false;
+      }
+    }
+
+    std::string text;
+    const ParamLookupResult textLookup = findUniqueParam(req.params, "text", text);
+    if (textLookup == ParamLookupResult::Missing) {
+      outErr = "Missing required parameter: text";
+      return false;
+    }
+    if (textLookup == ParamLookupResult::Duplicate) {
+      outErr = "Duplicate parameter: text";
+      return false;
+    }
+
+    BuiltCommand built{};
+    if (!buildQuickTypeCommand(text, req.appendEnter, req.allowMultiline, built, outErr)) {
+      return false;
+    }
+
+    const std::string preview = makeSingleLinePreview(built.payloadToType);
+    const bool needConfirm = cfg_.requireConfirmTap;
+    return beginBuiltCommandRun(
+        req, std::move(built), preview, needConfirm, nowMs, buttonCurrentlyHeld, outRunId, outErr);
+  }
+
+  outErr = "Action not allowlisted: " + req.actionId;
+  return false;
+}
+
+bool ActionDispatcher::submitCatalogScript(const ScriptEntry& entry,
+                                           const std::string& scriptContent,
+                                           const ActionRequest& req,
+                                           uint32_t nowMs,
+                                           bool buttonCurrentlyHeld,
+                                           std::string& outRunId,
+                                           std::string& outErr) {
+  outRunId.clear();
+  outErr.clear();
+
+  if (hasActiveRun() || executor_.isActive()) {
+    outErr = "Another action is already in progress";
     return false;
   }
 
-  std::string label;
-  const ParamLookupResult labelLookup = findUniqueParam(req.params, "label", label);
-  if (labelLookup == ParamLookupResult::Missing) {
-    outErr = "Missing required parameter: label";
+  if (req.actionId == "send_uac_yes") {
+    outErr = "Standalone UAC approval is not supported";
     return false;
   }
-  if (labelLookup == ParamLookupResult::Duplicate) {
-    outErr = "Duplicate parameter: label";
-    return false;
-  }
-  if (!validateTestLabel(label, outErr)) {
+  if (req.actionId != "run_catalog_script") {
+    outErr = "Unsupported actionId for catalog execution: " + req.actionId;
     return false;
   }
 
-  ++runSeq_;
-  runId_ = std::to_string(bootNonce_) + "-" + std::to_string(runSeq_);
-  activeSessionId_ = req.sessionId;
-  actionId_ = req.actionId;
-  stage_ = ActionStage::AwaitingButton;
-  percent_ = 0;
-  includesAutoUac_ = false;
-  detail_ = "Awaiting physical button confirmation";
-  pendingText_ = label;
-  pendingPreview_ = label;
-  awaitingStartedMs_ = nowMs;
-  requireReleaseBeforeConfirm_ = buttonCurrentlyHeld;
-  prevConfirmButtonHeld_ = buttonCurrentlyHeld;
+  BuiltCommand built{};
+  if (!buildExecutionCommand(entry,
+                             cfg_,
+                             req.params,
+                             scriptContent,
+                             req.appendEnter,
+                             req.allowMultiline,
+                             req.origin,
+                             built,
+                             outErr)) {
+    return false;
+  }
 
-  outRunId = runId_;
-  queueCurrentEvent();
-  return true;
+  // Whenever autoApproveUac is true, physical button confirmation is UNCONDITIONALLY required.
+  const bool needConfirm = built.autoApproveUac || entry.confirmButton || cfg_.requireConfirmTap;
+  const std::string preview = entry.name.empty() ? entry.filename : entry.name;
+
+  return beginBuiltCommandRun(
+      req, std::move(built), preview, needConfirm, nowMs, buttonCurrentlyHeld, outRunId, outErr);
 }
 
 bool ActionDispatcher::updateConfirmButton(bool buttonCurrentlyHeld, uint32_t nowMs) {
@@ -266,23 +422,35 @@ bool ActionDispatcher::updateConfirmButton(bool buttonCurrentlyHeld, uint32_t no
       executor_.abort();
       stage_ = ActionStage::Error;
       detail_ = "USB HID not ready";
-      pendingText_.clear();
+      hasPendingCommand_ = false;
+      pendingCommand_ = BuiltCommand{};
       pendingPreview_.clear();
+      eventQueue_.clear();
       queueCurrentEvent();
       return false;
     }
-    if (!executor_.startSingleLine(pendingText_, false, cfg_.keyDelayMs, nowMs)) {
+    if (!hasPendingCommand_ || !executor_.startBuiltCommand(pendingCommand_, cfg_, nowMs)) {
       executor_.abort();
       stage_ = ActionStage::Error;
       detail_ = "Failed to start HID executor";
-      pendingText_.clear();
+      hasPendingCommand_ = false;
+      pendingCommand_ = BuiltCommand{};
       pendingPreview_.clear();
+      eventQueue_.clear();
       queueCurrentEvent();
       return false;
     }
-    stage_ = ActionStage::Typing;
+
+    hasPendingCommand_ = false;
+    pendingCommand_ = BuiltCommand{};
     percent_ = 0;
-    detail_ = "Typing";
+    if (executor_.isDeliveringShell()) {
+      stage_ = ActionStage::DeliveringShell;
+      detail_ = "Opening shell";
+    } else {
+      stage_ = ActionStage::Typing;
+      detail_ = "Typing";
+    }
     queueCurrentEvent();
     return true;
   }
@@ -316,18 +484,29 @@ bool ActionDispatcher::tick(uint32_t nowMs, ActionEvent& outEvent) {
     if (isConfirmTimedOut(nowMs)) {
       cancelActiveRun("Confirmation timed out");
     }
-  } else if (stage_ == ActionStage::Typing) {
+  } else if (stage_ == ActionStage::DeliveringShell ||
+             stage_ == ActionStage::ApprovalKeystrokeSent ||
+             stage_ == ActionStage::Typing) {
     const HidExecutor::TickResult res = executor_.tick(nowMs);
-    if (res == HidExecutor::TickResult::Completed) {
+    if (res == HidExecutor::TickResult::ApprovalKeystrokeSent) {
+      stage_ = ActionStage::ApprovalKeystrokeSent;
+      detail_ = "Approval keystroke sent";
+      queueCurrentEvent();
+    } else if (res == HidExecutor::TickResult::StageChanged) {
+      stage_ = ActionStage::Typing;
+      detail_ = "Typing";
+      queueCurrentEvent();
+    } else if (res == HidExecutor::TickResult::Completed) {
       stage_ = ActionStage::HidReportsSent;
       percent_ = 100;
       detail_ = "HID reports sent";
-      pendingText_.clear();
+      hasPendingCommand_ = false;
+      pendingCommand_ = BuiltCommand{};
       pendingPreview_.clear();
       queueCurrentEvent();
     } else if (res == HidExecutor::TickResult::Aborted) {
       cancelActiveRun("HID execution aborted");
-    } else if (res == HidExecutor::TickResult::Running) {
+    } else if (res == HidExecutor::TickResult::Running && stage_ == ActionStage::Typing) {
       const uint8_t pct = executor_.percent();
       if (pct != percent_) {
         percent_ = pct;
@@ -337,9 +516,9 @@ bool ActionDispatcher::tick(uint32_t nowMs, ActionEvent& outEvent) {
     }
   }
 
-  if (hasPendingEvent_) {
-    outEvent = pendingEvent_;
-    hasPendingEvent_ = false;
+  if (!eventQueue_.empty()) {
+    outEvent = std::move(eventQueue_.front());
+    eventQueue_.pop_front();
     return true;
   }
 

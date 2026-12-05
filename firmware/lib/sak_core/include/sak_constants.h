@@ -20,7 +20,14 @@ inline constexpr size_t MAX_WIRE_MESSAGE_BYTES_M1 = 4096;
 inline constexpr size_t MAX_WIRE_MESSAGE_BYTES_M2 = 24576;
 inline constexpr size_t MAX_EDITABLE_FILE_BYTES = 12288;
 inline constexpr size_t MAX_HID_B64_SCRIPT_BYTES = 4096;
+inline constexpr size_t MAX_QUICK_TYPE_BYTES = 4096;
 inline constexpr size_t MAX_TEST_LABEL_BYTES = 64;
+
+inline constexpr uint8_t SAK_KEY_LEFT_CTRL = 0x80;
+inline constexpr uint8_t SAK_KEY_LEFT_SHIFT = 0x81;
+inline constexpr uint8_t SAK_KEY_LEFT_ALT = 0x82;
+inline constexpr uint8_t SAK_KEY_LEFT_GUI = 0x83;
+inline constexpr uint8_t SAK_KEY_RETURN = 0xB0;
 
 inline constexpr uint32_t BLE_REASSEMBLY_TIMEOUT_MS = 5000;
 inline constexpr size_t BLE_TX_QUEUE_MAX_EVENTS = 4;

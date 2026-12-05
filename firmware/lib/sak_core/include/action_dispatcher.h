@@ -9,7 +9,9 @@
 #include <vector>
 
 #include "app_config.h"
+#include "command_builder.h"
 #include "hid_executor.h"
+#include "script_catalog.h"
 
 // Pure C++ transport-agnostic ActionDispatcher and session-tagged inbound queue.
 // Zero Arduino or ESP-IDF headers allowed.
@@ -26,12 +28,6 @@ enum class ActionStage {
 };
 
 const char* actionStageToString(ActionStage stage);
-
-enum class TransportOrigin {
-  BleSingleSession,
-  MqttSingle,
-  MqttGroup,
-};
 
 struct QueuedCommand {
   uint32_t sessionId = 0;
@@ -93,6 +89,14 @@ class ActionDispatcher {
                     std::string& outRunId,
                     std::string& outErr);
 
+  bool submitCatalogScript(const ScriptEntry& entry,
+                           const std::string& scriptContent,
+                           const ActionRequest& req,
+                           uint32_t nowMs,
+                           bool buttonCurrentlyHeld,
+                           std::string& outRunId,
+                           std::string& outErr);
+
   bool updateConfirmButton(bool buttonCurrentlyHeld, uint32_t nowMs);
   bool abortRun(const std::string& runIdOrEmpty, const std::string& reason);
   void onSessionDisconnected(uint32_t sessionId);
@@ -106,6 +110,14 @@ class ActionDispatcher {
   bool isConfirmTimedOut(uint32_t nowMs) const;
   void cancelActiveRun(const std::string& reason);
   void queueCurrentEvent();
+  bool beginBuiltCommandRun(const ActionRequest& req,
+                            BuiltCommand&& built,
+                            const std::string& preview,
+                            bool needConfirm,
+                            uint32_t nowMs,
+                            bool buttonCurrentlyHeld,
+                            std::string& outRunId,
+                            std::string& outErr);
 
   HidExecutor& executor_;
   AppConfig cfg_;
@@ -120,12 +132,12 @@ class ActionDispatcher {
   bool includesAutoUac_ = false;
   std::string detail_;
 
-  std::string pendingText_;
+  bool hasPendingCommand_ = false;
+  BuiltCommand pendingCommand_{};
   std::string pendingPreview_;
   uint32_t awaitingStartedMs_ = 0;
   bool requireReleaseBeforeConfirm_ = false;
   bool prevConfirmButtonHeld_ = false;
 
-  bool hasPendingEvent_ = false;
-  ActionEvent pendingEvent_{};
+  std::deque<ActionEvent> eventQueue_;
 };
