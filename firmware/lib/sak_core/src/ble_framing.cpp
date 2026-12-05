@@ -242,6 +242,7 @@ bool BleTxPacer::promoteNextMessage() {
   if (hasPendingResponse_) {
     nextMsg = std::move(pendingResponse_);
     pendingResponse_.clear();
+    pendingResponse_.shrink_to_fit();
     hasPendingResponse_ = false;
   } else if (!queuedEvents_.empty()) {
     nextMsg = std::move(queuedEvents_.front());
@@ -250,11 +251,26 @@ bool BleTxPacer::promoteNextMessage() {
     return false;
   }
 
-  const uint8_t msgId = nextMsgId_;
+  if (chunkMaxBytes_ <= BLE_FRAME_HEADER_BYTES || nextMsg.size() > maxWireBytes_) {
+    return false;
+  }
+
+  const size_t maxPayloadPerChunk = chunkMaxBytes_ - BLE_FRAME_HEADER_BYTES;
+  const size_t totalBytes = nextMsg.size();
+  const size_t chunkCount =
+      totalBytes == 0 ? 1 : ((totalBytes + maxPayloadPerChunk - 1) / maxPayloadPerChunk);
+  if (chunkCount > static_cast<size_t>(std::numeric_limits<uint16_t>::max()) + 1) {
+    return false;
+  }
+
+  activeMsgId_ = nextMsgId_;
   nextMsgId_ = static_cast<uint8_t>(nextMsgId_ + 1);
-  activeChunks_ = encodeBleFrames(msgId, nextMsg, chunkMaxBytes_, maxWireBytes_);
-  activeChunkIdx_ = 0;
-  return !activeChunks_.empty();
+  activePayload_ = std::move(nextMsg);
+  activeOffset_ = 0;
+  activeSeq_ = 0;
+  activeChunkMaxBytes_ = chunkMaxBytes_;
+  activeMessageOpen_ = true;
+  return true;
 }
 
 bool BleTxPacer::popNextChunk(uint32_t nowMs, std::vector<uint8_t>& outChunk) {
@@ -268,19 +284,45 @@ bool BleTxPacer::popNextChunk(uint32_t nowMs, std::vector<uint8_t>& outChunk) {
     return false;
   }
 
-  while (activeChunkIdx_ >= activeChunks_.size()) {
-    activeChunks_.clear();
-    activeChunkIdx_ = 0;
+  while (!activeMessageOpen_) {
     if (!promoteNextMessage()) {
       return false;
     }
   }
 
-  outChunk = activeChunks_[activeChunkIdx_];
-  ++activeChunkIdx_;
-  if (activeChunkIdx_ >= activeChunks_.size()) {
-    activeChunks_.clear();
-    activeChunkIdx_ = 0;
+  const size_t maxPayloadPerChunk = activeChunkMaxBytes_ - BLE_FRAME_HEADER_BYTES;
+  const size_t totalBytes = activePayload_.size();
+  const size_t remaining = totalBytes - activeOffset_;
+  const size_t sliceLen = std::min(remaining, maxPayloadPerChunk);
+
+  uint8_t flags = 0;
+  if (activeSeq_ == 0) {
+    flags |= BLE_FRAME_FLAG_START;
+  }
+  const bool isLast = (activeOffset_ + sliceLen >= totalBytes);
+  if (isLast) {
+    flags |= BLE_FRAME_FLAG_END;
+  }
+
+  outChunk.reserve(BLE_FRAME_HEADER_BYTES + sliceLen);
+  outChunk.push_back(activeMsgId_);
+  outChunk.push_back(flags);
+  outChunk.push_back(static_cast<uint8_t>(activeSeq_ & 0xFF));
+  outChunk.push_back(static_cast<uint8_t>((activeSeq_ >> 8) & 0xFF));
+  if (sliceLen > 0) {
+    const auto* ptr = reinterpret_cast<const uint8_t*>(activePayload_.data() + activeOffset_);
+    outChunk.insert(outChunk.end(), ptr, ptr + sliceLen);
+  }
+
+  activeOffset_ += sliceLen;
+  if (isLast) {
+    activeMessageOpen_ = false;
+    activePayload_.clear();
+    activePayload_.shrink_to_fit();
+    activeOffset_ = 0;
+    activeSeq_ = 0;
+  } else {
+    activeSeq_ = static_cast<uint16_t>(activeSeq_ + 1);
   }
 
   hasSentAny_ = true;
@@ -289,17 +331,23 @@ bool BleTxPacer::popNextChunk(uint32_t nowMs, std::vector<uint8_t>& outChunk) {
 }
 
 void BleTxPacer::clearOnDisconnect() {
-  activeChunks_.clear();
-  activeChunkIdx_ = 0;
+  activeMessageOpen_ = false;
+  activeMsgId_ = 0;
+  activePayload_.clear();
+  activePayload_.shrink_to_fit();
+  activeOffset_ = 0;
+  activeSeq_ = 0;
+  activeChunkMaxBytes_ = chunkMaxBytes_;
   hasPendingResponse_ = false;
   pendingResponse_.clear();
+  pendingResponse_.shrink_to_fit();
   queuedEvents_.clear();
   hasSentAny_ = false;
   lastTxMs_ = 0;
 }
 
 bool BleTxPacer::hasPending() const {
-  return activeChunkIdx_ < activeChunks_.size() ||
+  return activeMessageOpen_ ||
          hasPendingResponse_ ||
          !queuedEvents_.empty();
 }

@@ -95,8 +95,12 @@ class BleTxPacer {
   bool hasSentAny_ = false;
   uint32_t lastTxMs_ = 0;
 
-  std::vector<std::vector<uint8_t>> activeChunks_;
-  size_t activeChunkIdx_ = 0;
+  bool activeMessageOpen_ = false;
+  uint8_t activeMsgId_ = 0;
+  std::string activePayload_;
+  size_t activeOffset_ = 0;
+  uint16_t activeSeq_ = 0;
+  size_t activeChunkMaxBytes_ = BLE_BASELINE_CHUNK_BYTES;
 
   bool hasPendingResponse_ = false;
   std::string pendingResponse_;

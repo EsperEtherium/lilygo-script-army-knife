@@ -77,7 +77,7 @@ std::string base64Encode(const std::string& raw) {
   return out;
 }
 
-bool base64DecodeBounded(const std::string& b64,
+bool base64DecodeBounded(std::string_view b64,
                          size_t maxDecodedBytes,
                          std::string& outRaw,
                          std::string& outErrCode,

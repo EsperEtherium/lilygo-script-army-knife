@@ -76,35 +76,45 @@ const char* actionStageToString(ActionStage stage) {
   return "error";
 }
 
-SessionCommandQueue::SessionCommandQueue(size_t maxCapacity)
-    : maxCapacity_(maxCapacity) {}
+SessionCommandQueue::SessionCommandQueue(size_t maxCapacity, size_t maxTotalBytes)
+    : maxCapacity_(maxCapacity), maxTotalBytes_(maxTotalBytes) {}
 
 bool SessionCommandQueue::enqueue(uint32_t sessionId, std::string json) {
   std::lock_guard<std::mutex> lock(mu_);
   if (maxCapacity_ == 0 || queue_.size() >= maxCapacity_) {
     return false;
   }
+  if (maxTotalBytes_ > 0 &&
+      (json.size() > maxTotalBytes_ || totalBytes_ > maxTotalBytes_ - json.size())) {
+    return false;
+  }
+  totalBytes_ += json.size();
   queue_.push_back(QueuedCommand{sessionId, std::move(json)});
   return true;
 }
 
 void SessionCommandQueue::discardSession(uint32_t sessionId) {
   std::lock_guard<std::mutex> lock(mu_);
-  queue_.erase(
-      std::remove_if(queue_.begin(), queue_.end(),
-                     [sessionId](const QueuedCommand& item) {
-                       return item.sessionId == sessionId;
-                     }),
-      queue_.end());
+  auto it = queue_.begin();
+  while (it != queue_.end()) {
+    if (it->sessionId == sessionId) {
+      totalBytes_ -= it->json.size();
+      it = queue_.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 bool SessionCommandQueue::popIfActive(uint32_t activeSessionId, QueuedCommand& out) {
   std::lock_guard<std::mutex> lock(mu_);
   while (!queue_.empty()) {
     if (activeSessionId == 0 || queue_.front().sessionId != activeSessionId) {
+      totalBytes_ -= queue_.front().json.size();
       queue_.pop_front();
       continue;
     }
+    totalBytes_ -= queue_.front().json.size();
     out = std::move(queue_.front());
     queue_.pop_front();
     return true;
@@ -116,6 +126,11 @@ bool SessionCommandQueue::popIfActive(uint32_t activeSessionId, QueuedCommand& o
 size_t SessionCommandQueue::size() const {
   std::lock_guard<std::mutex> lock(mu_);
   return queue_.size();
+}
+
+size_t SessionCommandQueue::totalBytes() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return totalBytes_;
 }
 
 ActionDispatcher::ActionDispatcher(HidExecutor& executor,

@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -56,17 +57,18 @@ class StorageManager {
   bool isMscAttached() const { return mscAttached_.load(std::memory_order_acquire); }
 
  private:
-  bool mountSdAndVerifyGeometry(const char*& outFaultLabel);
-  void cleanStaleTempAndBackupFiles();
+  bool mountSdAndVerifyGeometryLocked(const char*& outFaultLabel);
+  void cleanStaleTempAndBackupFilesLocked();
   void enterSdFault(const char* statusText);
-  void loadConfig();
-  void scanCatalog();
-  bool attachReadOnlyMsc();
+  void loadConfigLocked();
+  void scanCatalogLocked();
+  bool prepareReadOnlyMsc();
 
   static int32_t onMscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize);
   static int32_t onMscWrite(uint32_t lba, uint32_t offset, uint8_t* buffer, uint32_t bufsize);
   static bool onMscStartStop(uint8_t powerCondition, bool start, bool loadEject);
 
+  mutable std::mutex sdBusMu_;
   ModeController* modeCtrl_ = nullptr;
   USBMSC msc_;
   std::atomic<bool> sdHealthy_{false};

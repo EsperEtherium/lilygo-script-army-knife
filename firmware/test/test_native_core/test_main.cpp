@@ -1400,6 +1400,109 @@ void test_negotiated_chunk_bytes_clamping(void) {
   TEST_ASSERT_EQUAL_UINT32(180, static_cast<uint32_t>(clampNegotiatedChunkBytes(247)));
 }
 
+void test_ble_tx_pacer_streaming_large_response_20b(void) {
+  // 12288-byte raw payload -> 16384-byte Base64 inside ~16.5 KB JSON response.
+  std::string raw12k(MAX_EDITABLE_FILE_BYTES, '\0');
+  for (size_t i = 0; i < raw12k.size(); ++i) {
+    raw12k[i] = static_cast<char>((i * 7U + 13U) & 0xFFU);
+  }
+  const std::string resp =
+      std::string(R"({"id":7,"ok":true,"data":{"path":"/scripts/big.ps1","sizeBytes":12288,"contentBase64":")") +
+      base64Encode(raw12k) + R"("}})";
+  TEST_ASSERT_GREATER_THAN_UINT32(16384, static_cast<uint32_t>(resp.size()));
+  TEST_ASSERT_LESS_THAN_UINT32(static_cast<uint32_t>(MAX_WIRE_MESSAGE_BYTES_M2),
+                               static_cast<uint32_t>(resp.size()));
+
+  const auto expectedFrames =
+      encodeBleFrames(1, resp, BLE_BASELINE_CHUNK_BYTES, MAX_WIRE_MESSAGE_BYTES_M2);
+  TEST_ASSERT_GREATER_THAN_UINT32(1000, static_cast<uint32_t>(expectedFrames.size()));
+
+  BleTxPacer pacer(BLE_BASELINE_CHUNK_BYTES,
+                   MAX_WIRE_MESSAGE_BYTES_M2,
+                   BLE_TX_PACING_INTERVAL_MS,
+                   BLE_TX_QUEUE_MAX_EVENTS);
+  TEST_ASSERT_TRUE(pacer.enqueueResponse(resp));
+
+  BleFrameDecoder decoder(MAX_WIRE_MESSAGE_BYTES_M2, BLE_REASSEMBLY_TIMEOUT_MS);
+  std::vector<uint8_t> chunk;
+  std::string reassembled;
+  FrameErrorCode err = FrameErrorCode::None;
+  size_t chunkIdx = 0;
+  uint32_t nowMs = 1000;
+  bool completed = false;
+
+  while (pacer.hasPending()) {
+    if (pacer.popNextChunk(nowMs, chunk)) {
+      TEST_ASSERT_LESS_THAN_UINT32(static_cast<uint32_t>(expectedFrames.size()),
+                                   static_cast<uint32_t>(chunkIdx));
+      TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(expectedFrames[chunkIdx].size()),
+                               static_cast<uint32_t>(chunk.size()));
+      TEST_ASSERT_EQUAL_MEMORY(expectedFrames[chunkIdx].data(), chunk.data(), chunk.size());
+
+      const FrameFeedStatus st = decoder.feed(chunk.data(), chunk.size(), nowMs, reassembled, err);
+      TEST_ASSERT_NOT_EQUAL(static_cast<int>(FrameFeedStatus::Error), static_cast<int>(st));
+      if (st == FrameFeedStatus::Complete) {
+        completed = true;
+      }
+      ++chunkIdx;
+    }
+    nowMs += BLE_TX_PACING_INTERVAL_MS;
+  }
+
+  TEST_ASSERT_TRUE(completed);
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(expectedFrames.size()),
+                           static_cast<uint32_t>(chunkIdx));
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(resp.size()),
+                           static_cast<uint32_t>(reassembled.size()));
+  TEST_ASSERT_EQUAL_STRING(resp.c_str(), reassembled.c_str());
+
+  // Empty payload edge case streams a single 4-byte START|END frame identically.
+  TEST_ASSERT_TRUE(pacer.enqueueResponse(""));
+  TEST_ASSERT_TRUE(pacer.popNextChunk(nowMs, chunk));
+  TEST_ASSERT_EQUAL_UINT32(4, static_cast<uint32_t>(chunk.size()));
+  TEST_ASSERT_EQUAL_UINT8(BLE_FRAME_FLAG_START | BLE_FRAME_FLAG_END, chunk[1]);
+  TEST_ASSERT_FALSE(pacer.hasPending());
+  const FrameFeedStatus emptySt = decoder.feed(chunk.data(), chunk.size(), nowMs, reassembled, err);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(FrameFeedStatus::Complete), static_cast<int>(emptySt));
+  TEST_ASSERT_EQUAL_STRING("", reassembled.c_str());
+}
+
+void test_session_command_queue_byte_cap_and_accounting(void) {
+  SessionCommandQueue queue(4, 32768);
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.totalBytes()));
+
+  // Enqueue one 20 KB command (succeeds); a second 20 KB command exceeds 32768-byte cap (rejected).
+  const std::string cmd20k(20000, 'a');
+  const std::string cmd12k(12768, 'b');
+  TEST_ASSERT_TRUE(queue.enqueue(1, cmd20k));
+  TEST_ASSERT_EQUAL_UINT32(20000, static_cast<uint32_t>(queue.totalBytes()));
+  TEST_ASSERT_FALSE(queue.enqueue(1, cmd20k));
+  TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(queue.size()));
+  TEST_ASSERT_EQUAL_UINT32(20000, static_cast<uint32_t>(queue.totalBytes()));
+
+  // Exact boundary fill to 32768 bytes succeeds; 1 more byte fails.
+  TEST_ASSERT_TRUE(queue.enqueue(2, cmd12k));
+  TEST_ASSERT_EQUAL_UINT32(32768, static_cast<uint32_t>(queue.totalBytes()));
+  TEST_ASSERT_FALSE(queue.enqueue(2, "x"));
+
+  // Discarding session 1 frees its 20000 bytes accurately.
+  queue.discardSession(1);
+  TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(queue.size()));
+  TEST_ASSERT_EQUAL_UINT32(12768, static_cast<uint32_t>(queue.totalBytes()));
+
+  // Popping active session 2 frees remaining bytes.
+  QueuedCommand popped{};
+  TEST_ASSERT_TRUE(queue.popIfActive(2, popped));
+  TEST_ASSERT_EQUAL_UINT32(12768, static_cast<uint32_t>(popped.json.size()));
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.size()));
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.totalBytes()));
+
+  // Stale session entry skipped during popIfActive also frees its bytes.
+  TEST_ASSERT_TRUE(queue.enqueue(1, std::string(1000, 's')));
+  TEST_ASSERT_FALSE(queue.popIfActive(2, popped));
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.totalBytes()));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1432,5 +1535,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_deletable_path_blocks_protected_files);
   RUN_TEST(test_ble_edit_disconnect_cleanup_and_commit_before_publish);
   RUN_TEST(test_negotiated_chunk_bytes_clamping);
+  RUN_TEST(test_ble_tx_pacer_streaming_large_response_20b);
+  RUN_TEST(test_session_command_queue_byte_cap_and_accounting);
   return UNITY_END();
 }

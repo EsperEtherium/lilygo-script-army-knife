@@ -101,5 +101,5 @@ class BleService {
                       MAX_WIRE_MESSAGE_BYTES_M2,
                       BLE_TX_PACING_INTERVAL_MS,
                       BLE_TX_QUEUE_MAX_EVENTS};
-  SessionCommandQueue cmdQueue_{16};
+  SessionCommandQueue cmdQueue_{4, SessionCommandQueue::kDefaultMaxTotalBytes};
 };

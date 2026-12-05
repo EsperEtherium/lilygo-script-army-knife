@@ -97,14 +97,18 @@ void cleanDirTempAndBackupFiles(const char* dirPath) {
   }
 
   for (const std::string& name : bakFiles) {
-    const std::string bakPath = joinDirPath(dirPath, name);
     const std::string origName = name.substr(0, name.size() - 4U);
-    if (!origName.empty()) {
-      const std::string origPath = joinDirPath(dirPath, origName);
-      if (!SD_MMC.exists(origPath.c_str())) {
-        if (SD_MMC.rename(bakPath.c_str(), origPath.c_str())) {
-          continue;
-        }
+    if (origName.empty()) {
+      continue;
+    }
+    const std::string origPath = joinDirPath(dirPath, origName);
+    if (!isSafeEditablePath(origPath)) {
+      continue;
+    }
+    const std::string bakPath = joinDirPath(dirPath, name);
+    if (!SD_MMC.exists(origPath.c_str())) {
+      if (SD_MMC.rename(bakPath.c_str(), origPath.c_str())) {
+        continue;
       }
     }
     (void)SD_MMC.remove(bakPath.c_str());
@@ -254,7 +258,7 @@ extern "C" bool tud_msc_is_writable_cb(uint8_t /*lun*/) {
   return false;
 }
 
-bool StorageManager::mountSdAndVerifyGeometry(const char*& outFaultLabel) {
+bool StorageManager::mountSdAndVerifyGeometryLocked(const char*& outFaultLabel) {
   outFaultLabel = "SD UNREADABLE";
   sectorSize_ = 0;
   sectorCount_ = 0;
@@ -317,7 +321,7 @@ bool StorageManager::mountSdAndVerifyGeometry(const char*& outFaultLabel) {
   return true;
 }
 
-void StorageManager::cleanStaleTempAndBackupFiles() {
+void StorageManager::cleanStaleTempAndBackupFilesLocked() {
   cleanDirTempAndBackupFiles("/");
   cleanDirTempAndBackupFiles(kScriptsDir);
 }
@@ -338,22 +342,33 @@ bool StorageManager::begin(ModeController& modeCtrl) {
   msc_.mediaPresent(false);
 
   const char* faultLabel = "SD UNREADABLE";
-  if (!mountSdAndVerifyGeometry(faultLabel)) {
+  bool mounted = false;
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    mounted = mountSdAndVerifyGeometryLocked(faultLabel);
+    if (mounted) {
+      loadConfigLocked();
+      scanCatalogLocked();
+    }
+  }
+  if (!mounted) {
     enterSdFault(faultLabel);
     return false;
   }
 
-  loadConfig();
-  scanCatalog();
-
-  if (!attachReadOnlyMsc()) {
-    SD_MMC.end();
+  if (!prepareReadOnlyMsc()) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
     enterSdFault("SD UNREADABLE");
     return false;
   }
 
   sdHealthy_.store(true, std::memory_order_release);
   sdStatusText_ = "OK";
+  mscAttached_.store(true, std::memory_order_release);
+  msc_.mediaPresent(true);
   return true;
 }
 
@@ -383,39 +398,47 @@ bool StorageManager::enterBleEdit(ModeController& modeCtrl,
     return false;
   }
 
-  if (!SD_MMC.exists(kScriptsDir)) {
-    if (!SD_MMC.mkdir(kScriptsDir)) {
-      (void)modeCtrl.commitTransition(false);
-      enterSdFault("SD UNREADABLE");
-      err = "Failed to create /scripts directory";
-      return false;
+  bool scriptsDirOk = true;
+  bool writable = false;
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    if (!SD_MMC.exists(kScriptsDir)) {
+      scriptsDirOk = SD_MMC.mkdir(kScriptsDir);
+    }
+
+    if (scriptsDirOk) {
+      cleanStaleTempAndBackupFilesLocked();
+
+      // Verify SD card is still present, readable, and writable.
+      if (SD_MMC.cardType() != CARD_NONE) {
+        File root = SD_MMC.open("/", FILE_READ);
+        const bool rootOk = static_cast<bool>(root) && root.isDirectory();
+        if (root) {
+          root.close();
+        }
+        if (rootOk) {
+          if (SD_MMC.exists(kWriteProbePath)) {
+            (void)SD_MMC.remove(kWriteProbePath);
+          }
+          File probe = SD_MMC.open(kWriteProbePath, FILE_WRITE);
+          if (probe) {
+            const uint8_t b = 0x5A;
+            const size_t wrote = probe.write(&b, 1);
+            probe.flush();
+            probe.close();
+            (void)SD_MMC.remove(kWriteProbePath);
+            writable = (wrote == 1U);
+          }
+        }
+      }
     }
   }
 
-  cleanStaleTempAndBackupFiles();
-
-  // Verify SD card is still present, readable, and writable.
-  bool writable = false;
-  if (SD_MMC.cardType() != CARD_NONE) {
-    File root = SD_MMC.open("/", FILE_READ);
-    const bool rootOk = static_cast<bool>(root) && root.isDirectory();
-    if (root) {
-      root.close();
-    }
-    if (rootOk) {
-      if (SD_MMC.exists(kWriteProbePath)) {
-        (void)SD_MMC.remove(kWriteProbePath);
-      }
-      File probe = SD_MMC.open(kWriteProbePath, FILE_WRITE);
-      if (probe) {
-        const uint8_t b = 0x5A;
-        const size_t wrote = probe.write(&b, 1);
-        probe.flush();
-        probe.close();
-        (void)SD_MMC.remove(kWriteProbePath);
-        writable = (wrote == 1U);
-      }
-    }
+  if (!scriptsDirOk) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD UNREADABLE");
+    err = "Failed to create /scripts directory";
+    return false;
   }
 
   if (!writable) {
@@ -454,34 +477,48 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
   msc_.mediaPresent(false);
 
   if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
-    SD_MMC.end();
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
     (void)modeCtrl.commitTransition(false);
     enterSdFault("MSC DRAIN TIMEOUT");
     err = "Timed out draining USB MSC callbacks";
     return false;
   }
 
-  if (SD_MMC.cardType() != CARD_NONE) {
-    cleanStaleTempAndBackupFiles();
-  }
-
   // Flush and cleanly remount SD_MMC so host USB MSC sees committed FAT sectors.
   sdHealthy_.store(false, std::memory_order_release);
-  SD_MMC.end();
+  bool remounted = false;
+  {
+    std::lock_guard<std::mutex> busLock(sdBusMu_);
+    if (SD_MMC.cardType() != CARD_NONE) {
+      cleanStaleTempAndBackupFilesLocked();
+    }
+    SD_MMC.end();
 
-  const char* faultLabel = "SD REMOUNT FAILED";
-  if (!mountSdAndVerifyGeometry(faultLabel)) {
+    const char* faultLabel = "SD REMOUNT FAILED";
+    remounted = mountSdAndVerifyGeometryLocked(faultLabel);
+    if (remounted) {
+      loadConfigLocked();
+      scanCatalogLocked();
+    }
+  }
+
+  if (!remounted) {
     (void)modeCtrl.commitTransition(false);
     enterSdFault("SD REMOUNT FAILED");
     err = "Failed to remount microSD card";
     return false;
   }
 
-  loadConfig();
-  scanCatalog();
-
-  if (!attachReadOnlyMsc()) {
-    SD_MMC.end();
+  // Prepare USB MSC geometry/callbacks with mediaPresent(false) first so the host
+  // cannot issue READ10 before sdHealthy_ is true and RUN mode is committed.
+  if (!prepareReadOnlyMsc()) {
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
     (void)modeCtrl.commitTransition(false);
     enterSdFault("SD REMOUNT FAILED");
     err = "Failed to re-attach read-only USB MSC";
@@ -490,14 +527,24 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
 
   sdHealthy_.store(true, std::memory_order_release);
   sdStatusText_ = "OK";
+  mscAttached_.store(true, std::memory_order_release);
 
   if (!modeCtrl.commitTransition(true)) {
-    SD_MMC.end();
+    mscAttached_.store(false, std::memory_order_release);
+    sdHealthy_.store(false, std::memory_order_release);
+    msc_.mediaPresent(false);
+    {
+      std::lock_guard<std::mutex> busLock(sdBusMu_);
+      SD_MMC.end();
+    }
+    (void)modeCtrl.commitTransition(false);
     enterSdFault("SD REMOUNT FAILED");
     err = "Failed to publish RUN mode";
     return false;
   }
 
+  // Publish media presence to host ONLY after RUN mode and sdHealthy_ are live.
+  msc_.mediaPresent(true);
   return true;
 }
 
@@ -517,6 +564,13 @@ bool StorageManager::readEditableFile(const std::string& path,
   if (!isSafeEditablePath(path)) {
     outErrCode = "INVALID_PATH";
     outErrMsg = "Path is not editable";
+    return false;
+  }
+
+  std::lock_guard<std::mutex> busLock(sdBusMu_);
+  if (!sdHealthy()) {
+    outErrCode = "SD_UNAVAILABLE";
+    outErrMsg = "microSD unavailable";
     return false;
   }
   if (!SD_MMC.exists(path.c_str())) {
@@ -592,6 +646,13 @@ bool StorageManager::writeFileAtomic(const std::string& path,
       outErrMsg = parseErr.empty() ? "Invalid config JSON" : parseErr;
       return false;
     }
+  }
+
+  std::lock_guard<std::mutex> busLock(sdBusMu_);
+  if (!sdHealthy()) {
+    outErrCode = "SD_UNAVAILABLE";
+    outErrMsg = "microSD unavailable";
+    return false;
   }
 
   if (path.size() > kScriptsPrefixLen &&
@@ -688,9 +749,9 @@ bool StorageManager::writeFileAtomic(const std::string& path,
   }
 
   if (path == kConfigPath) {
-    loadConfig();
+    loadConfigLocked();
   } else {
-    scanCatalog();
+    scanCatalogLocked();
   }
   return true;
 }
@@ -716,6 +777,13 @@ bool StorageManager::deleteFileSafe(const std::string& path,
     outErrMsg = "Path is not deletable";
     return false;
   }
+
+  std::lock_guard<std::mutex> busLock(sdBusMu_);
+  if (!sdHealthy()) {
+    outErrCode = "SD_UNAVAILABLE";
+    outErrMsg = "microSD unavailable";
+    return false;
+  }
   if (!SD_MMC.exists(path.c_str())) {
     outErrCode = "FILE_NOT_FOUND";
     outErrMsg = "File not found: " + path;
@@ -727,7 +795,7 @@ bool StorageManager::deleteFileSafe(const std::string& path,
     return false;
   }
 
-  scanCatalog();
+  scanCatalogLocked();
   return true;
 }
 
@@ -750,7 +818,7 @@ void StorageManager::enterSdFault(const char* statusText) {
   }
 }
 
-void StorageManager::loadConfig() {
+void StorageManager::loadConfigLocked() {
   config_ = defaultAppConfig();
   std::string json;
   if (!readBoundedFile(kConfigPath, MAX_EDITABLE_FILE_BYTES, json)) {
@@ -763,7 +831,7 @@ void StorageManager::loadConfig() {
   }
 }
 
-void StorageManager::scanCatalog() {
+void StorageManager::scanCatalogLocked() {
   catalog_.clear();
   if (!SD_MMC.exists(kScriptsDir)) {
     return;
@@ -813,7 +881,9 @@ void StorageManager::scanCatalog() {
             });
 }
 
-bool StorageManager::attachReadOnlyMsc() {
+bool StorageManager::prepareReadOnlyMsc() {
+  msc_.mediaPresent(false);
+  mscAttached_.store(false, std::memory_order_release);
   msc_.vendorID("LILYGO");
   msc_.productID("ScriptKnife RO");
   msc_.productRevision("1.0");
@@ -827,8 +897,8 @@ bool StorageManager::attachReadOnlyMsc() {
     return false;
   }
 
-  mscAttached_.store(true, std::memory_order_release);
-  msc_.mediaPresent(true);
+  // Keep media hidden until caller marks sdHealthy_ and commits RUN mode.
+  msc_.mediaPresent(false);
   return true;
 }
 
@@ -856,6 +926,14 @@ int32_t StorageManager::onMscRead(uint32_t lba,
   const uint64_t startByte =
       static_cast<uint64_t>(lba) * self->sectorSize_ + offset;
   if (startByte >= totalBytes || bufsize > totalBytes - startByte) {
+    return -1;
+  }
+
+  // Serialize SDMMC transactions against main-loop SD_MMC reads (never acquire
+  // ModeController::mu_ while holding sdBusMu_).
+  std::lock_guard<std::mutex> busLock(self->sdBusMu_);
+  if (!self->sdHealthy_.load(std::memory_order_acquire) ||
+      !self->mscAttached_.load(std::memory_order_acquire)) {
     return -1;
   }
 

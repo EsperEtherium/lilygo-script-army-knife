@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
 
 #include "action_dispatcher.h"
 #include "app_config.h"
@@ -333,16 +334,25 @@ std::string handleReadFile(uint32_t cmdId, JsonObjectConst reqObj) {
     return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
   }
 
+  const size_t rawSize = raw.size();
+  std::string encoded = base64Encode(raw);
+  raw.clear();
+  raw.shrink_to_fit();
+
   JsonDocument doc;
   doc["id"] = cmdId;
   doc["ok"] = true;
   JsonObject data = doc["data"].to<JsonObject>();
   data["path"] = path;
-  data["sizeBytes"] = raw.size();
-  data["contentBase64"] = base64Encode(raw);
+  data["sizeBytes"] = rawSize;
+  // Pass const char* so ArduinoJson references encoded without duplicating the buffer.
+  data["contentBase64"] = encoded.c_str();
 
   std::string out;
+  out.reserve(encoded.size() + path.size() + 128U);
   serializeJson(doc, out);
+  encoded.clear();
+  encoded.shrink_to_fit();
   if (out.size() > MAX_WIRE_MESSAGE_BYTES_M2) {
     return makeErrorResponseJson(
         cmdId, "RESPONSE_TOO_LARGE", "Encoded file exceeds wire message limit");
@@ -373,12 +383,13 @@ std::string handleWriteFile(uint32_t cmdId, JsonObjectConst reqObj) {
   }
 
   const std::string path = pathVar.as<std::string>();
-  const std::string b64 = b64Var.as<std::string>();
+  const char* b64Ptr = b64Var.as<const char*>();
+  const std::string_view b64View(b64Ptr != nullptr ? b64Ptr : "");
 
   std::string raw;
   std::string errCode;
   std::string errMsg;
-  if (!base64DecodeBounded(b64, MAX_EDITABLE_FILE_BYTES, raw, errCode, errMsg)) {
+  if (!base64DecodeBounded(b64View, MAX_EDITABLE_FILE_BYTES, raw, errCode, errMsg)) {
     return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
   }
 
@@ -514,9 +525,14 @@ std::string handleSetChunkSize(uint32_t cmdId, JsonObjectConst reqObj) {
         cmdId, "INVALID_PARAMS", "Missing integer 'chunkMaxBytes'");
   }
   const int64_t requestedRaw = chunkVar.as<int64_t>();
-  if (requestedRaw < 0) {
+  if (requestedRaw < static_cast<int64_t>(BLE_BASELINE_CHUNK_BYTES) ||
+      requestedRaw > static_cast<int64_t>(BLE_MAX_NEGOTIATED_CHUNK_BYTES)) {
     return makeErrorResponseJson(
-        cmdId, "INVALID_PARAMS", "Field 'chunkMaxBytes' must be non-negative");
+        cmdId,
+        "INVALID_PARAMS",
+        "Field 'chunkMaxBytes' out of supported range [" +
+            std::to_string(BLE_BASELINE_CHUNK_BYTES) + ", " +
+            std::to_string(BLE_MAX_NEGOTIATED_CHUNK_BYTES) + "]");
   }
 
   size_t appliedBytes = BLE_BASELINE_CHUNK_BYTES;

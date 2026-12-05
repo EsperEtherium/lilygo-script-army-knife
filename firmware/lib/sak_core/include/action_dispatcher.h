@@ -40,15 +40,21 @@ struct QueuedCommand {
 
 class SessionCommandQueue {
  public:
-  explicit SessionCommandQueue(size_t maxCapacity = 16);
+  static constexpr size_t kDefaultMaxTotalBytes = 32768;
+
+  explicit SessionCommandQueue(size_t maxCapacity = 16,
+                               size_t maxTotalBytes = kDefaultMaxTotalBytes);
 
   bool enqueue(uint32_t sessionId, std::string json);
   void discardSession(uint32_t sessionId);
   bool popIfActive(uint32_t activeSessionId, QueuedCommand& out);
   size_t size() const;
+  size_t totalBytes() const;
 
  private:
   size_t maxCapacity_;
+  size_t maxTotalBytes_;
+  size_t totalBytes_ = 0;
   mutable std::mutex mu_;
   std::deque<QueuedCommand> queue_;
 };
