@@ -1,0 +1,10 @@
+{
+  "deviceName": "ScriptKnife",
+  "volumeLabel": "TDONGLE",
+  "keyDelayMs": 8,
+  "shellDelayMs": 600,
+  "uacDelayMs": 1500,
+  "cmdReadyDelayMs": 800,
+  "lineDelayMs": 30,
+  "requireConfirmTap": true
+}
