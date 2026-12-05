@@ -27,6 +27,8 @@ class DisplayUi {
 
   void showInfo(const std::string& volumeLabel, size_t bondCount);
 
+  // passkeyOrZero == 0 renders the waiting state before a 6-digit passkey
+  // (100000..999999) is issued.
   void showPairingWindow(uint8_t secsLeft, uint32_t passkeyOrZero);
 
   void showConfirmAction(const std::string& actionId,

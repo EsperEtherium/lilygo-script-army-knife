@@ -121,6 +121,39 @@ std::string extractBasename(const char* rawPath) {
   return (slash != std::string::npos) ? path.substr(slash + 1) : path;
 }
 
+// Keep the 512-byte DMA bounce buffer off onMscRead's stack on the aligned fast path.
+__attribute__((noinline))
+int32_t readUnalignedSectors(uint8_t pdrv,
+                             uint16_t sectorSize,
+                             uint64_t startByte,
+                             void* buffer,
+                             uint32_t bufsize) {
+  if (sectorSize > kExpectedSectorBytes) {
+    return -1;
+  }
+
+  alignas(4) uint8_t sectorBuf[kExpectedSectorBytes];
+  uint8_t* dst = static_cast<uint8_t*>(buffer);
+  uint32_t remaining = bufsize;
+  uint64_t curByte = startByte;
+
+  while (remaining > 0) {
+    const uint32_t curLba = static_cast<uint32_t>(curByte / sectorSize);
+    const uint32_t inSectorOffset = static_cast<uint32_t>(curByte % sectorSize);
+    const uint32_t chunk = std::min<uint32_t>(
+        remaining, static_cast<uint32_t>(sectorSize) - inSectorOffset);
+    if (disk_read(pdrv, sectorBuf, static_cast<DWORD>(curLba), 1) != RES_OK) {
+      return -1;
+    }
+    std::memcpy(dst, sectorBuf + inSectorOffset, chunk);
+    dst += chunk;
+    curByte += chunk;
+    remaining -= chunk;
+  }
+
+  return static_cast<int32_t>(bufsize);
+}
+
 }  // namespace
 
 StorageManager* StorageManager::s_instance_ = nullptr;
@@ -133,8 +166,8 @@ extern "C" bool tud_msc_is_writable_cb(uint8_t /*lun*/) {
 bool StorageManager::begin(ModeController& modeCtrl) {
   s_instance_ = this;
   modeCtrl_ = &modeCtrl;
-  sdHealthy_ = false;
-  mscAttached_ = false;
+  sdHealthy_.store(false, std::memory_order_release);
+  mscAttached_.store(false, std::memory_order_release);
   sectorSize_ = 0;
   sectorCount_ = 0;
   pdrv_ = 0;
@@ -206,14 +239,14 @@ bool StorageManager::begin(ModeController& modeCtrl) {
     return false;
   }
 
-  sdHealthy_ = true;
+  sdHealthy_.store(true, std::memory_order_release);
   sdStatusText_ = "OK";
   return true;
 }
 
 void StorageManager::enterSdFault(const char* statusText) {
-  sdHealthy_ = false;
-  mscAttached_ = false;
+  sdHealthy_.store(false, std::memory_order_release);
+  mscAttached_.store(false, std::memory_order_release);
   msc_.mediaPresent(false);
   sdStatusText_ = statusText;
   config_ = defaultAppConfig();
@@ -296,11 +329,11 @@ bool StorageManager::attachReadOnlyMsc() {
 
   if (!msc_.begin(sectorCount_, sectorSize_)) {
     msc_.mediaPresent(false);
-    mscAttached_ = false;
+    mscAttached_.store(false, std::memory_order_release);
     return false;
   }
 
-  mscAttached_ = true;
+  mscAttached_.store(true, std::memory_order_release);
   msc_.mediaPresent(true);
   return true;
 }
@@ -311,7 +344,10 @@ int32_t StorageManager::onMscRead(uint32_t lba,
                                   uint32_t bufsize) {
   StorageManager* self = s_instance_;
   MscCallbackGuard guard(self != nullptr ? self->modeCtrl_ : nullptr);
-  if (!guard.entered() || self == nullptr || !self->sdHealthy_ || !self->mscAttached_) {
+  if (!guard.entered() ||
+      self == nullptr ||
+      !self->sdHealthy_.load(std::memory_order_acquire) ||
+      !self->mscAttached_.load(std::memory_order_acquire)) {
     return -1;
   }
   if (bufsize == 0) {
@@ -338,29 +374,7 @@ int32_t StorageManager::onMscRead(uint32_t lba,
     return (res == RES_OK) ? static_cast<int32_t>(bufsize) : -1;
   }
 
-  uint8_t* dst = static_cast<uint8_t*>(buffer);
-  uint32_t remaining = bufsize;
-  uint64_t curByte = startByte;
-  uint8_t sectorBuf[kExpectedSectorBytes]{};
-  if (self->sectorSize_ > sizeof(sectorBuf)) {
-    return -1;
-  }
-
-  while (remaining > 0) {
-    const uint32_t curLba = static_cast<uint32_t>(curByte / self->sectorSize_);
-    const uint32_t inSectorOffset = static_cast<uint32_t>(curByte % self->sectorSize_);
-    const uint32_t chunk = std::min<uint32_t>(
-        remaining, static_cast<uint32_t>(self->sectorSize_) - inSectorOffset);
-    if (disk_read(self->pdrv_, sectorBuf, static_cast<DWORD>(curLba), 1) != RES_OK) {
-      return -1;
-    }
-    std::memcpy(dst, sectorBuf + inSectorOffset, chunk);
-    dst += chunk;
-    curByte += chunk;
-    remaining -= chunk;
-  }
-
-  return static_cast<int32_t>(bufsize);
+  return readUnalignedSectors(self->pdrv_, self->sectorSize_, startByte, buffer, bufsize);
 }
 
 int32_t StorageManager::onMscWrite(uint32_t /*lba*/,

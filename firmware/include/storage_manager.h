@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -26,11 +27,11 @@ class StorageManager {
   // detached, retains defaultAppConfig(), and returns false without crashing.
   bool begin(ModeController& modeCtrl);
 
-  bool sdHealthy() const { return sdHealthy_; }
+  bool sdHealthy() const { return sdHealthy_.load(std::memory_order_acquire); }
   const std::string& sdStatusText() const { return sdStatusText_; }
   const AppConfig& config() const { return config_; }
   const std::vector<ScriptEntry>& catalog() const { return catalog_; }
-  bool isMscAttached() const { return mscAttached_; }
+  bool isMscAttached() const { return mscAttached_.load(std::memory_order_acquire); }
 
  private:
   void enterSdFault(const char* statusText);
@@ -44,8 +45,8 @@ class StorageManager {
 
   ModeController* modeCtrl_ = nullptr;
   USBMSC msc_;
-  bool sdHealthy_ = false;
-  bool mscAttached_ = false;
+  std::atomic<bool> sdHealthy_{false};
+  std::atomic<bool> mscAttached_{false};
   std::string sdStatusText_ = "NO SD CARD";
   AppConfig config_ = defaultAppConfig();
   std::vector<ScriptEntry> catalog_;

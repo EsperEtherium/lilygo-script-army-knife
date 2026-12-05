@@ -70,7 +70,11 @@ enum class StageKind : uint8_t {
 };
 
 StageKind classifyStage(const std::string& stageLabel) {
-  if (containsIgnoreCase(stageLabel, "abort")) {
+  if (containsIgnoreCase(stageLabel, "abort") ||
+      containsIgnoreCase(stageLabel, "timed out") ||
+      containsIgnoreCase(stageLabel, "timeout") ||
+      containsIgnoreCase(stageLabel, "cancel") ||
+      containsIgnoreCase(stageLabel, "disconnect")) {
     return StageKind::Aborted;
   }
   if (containsIgnoreCase(stageLabel, "error") || containsIgnoreCase(stageLabel, "fail")) {
