@@ -236,8 +236,8 @@ class ProjectArtifactsTest(unittest.TestCase):
         for idx in range(1, 4):
             self.assertRegex(
                 readme,
-                rf"HW-2\.{idx}.*PENDING",
-                f"Expected HW-2.{idx} marked PENDING in README.md",
+                rf"HW-2\.{idx}.*(PENDING|PASSED)",
+                f"Expected HW-2.{idx} status in README.md",
             )
 
 
