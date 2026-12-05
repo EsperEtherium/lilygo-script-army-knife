@@ -150,6 +150,10 @@ void ActionDispatcher::queueCurrentEvent() {
   hasPendingEvent_ = true;
 }
 
+bool ActionDispatcher::isConfirmTimedOut(uint32_t nowMs) const {
+  return static_cast<uint32_t>(nowMs - awaitingStartedMs_) >= kConfirmTimeoutMs;
+}
+
 void ActionDispatcher::cancelActiveRun(const std::string& reason) {
   executor_.abort();
   stage_ = ActionStage::Aborted;
@@ -226,6 +230,11 @@ bool ActionDispatcher::updateConfirmButton(bool buttonCurrentlyHeld, uint32_t no
     return false;
   }
 
+  if (isConfirmTimedOut(nowMs)) {
+    cancelActiveRun("Confirmation timed out");
+    return false;
+  }
+
   if (requireReleaseBeforeConfirm_) {
     if (!buttonCurrentlyHeld) {
       requireReleaseBeforeConfirm_ = false;
@@ -280,7 +289,7 @@ void ActionDispatcher::onSessionDisconnected(uint32_t sessionId) {
 
 bool ActionDispatcher::tick(uint32_t nowMs, ActionEvent& outEvent) {
   if (stage_ == ActionStage::AwaitingButton) {
-    if (static_cast<uint32_t>(nowMs - awaitingStartedMs_) >= kConfirmTimeoutMs) {
+    if (isConfirmTimedOut(nowMs)) {
       cancelActiveRun("Confirmation timed out");
     }
   } else if (stage_ == ActionStage::Typing) {

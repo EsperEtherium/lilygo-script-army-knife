@@ -893,6 +893,7 @@ void test_mode_controller_commit_before_publish_and_drain(void) {
   TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
   TEST_ASSERT_FALSE(modeCtrl.isTransitioning());
   TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit), static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.tryEnterMscCallback());
 
   // BLE disconnect during BleEdit initiates return to Run, published stays BleEdit until commit(true/false).
   TEST_ASSERT_TRUE(modeCtrl.onBleDisconnectedDuringEdit());
@@ -1079,6 +1080,93 @@ void test_hid_executor_timing_enter_and_abort(void) {
   TEST_ASSERT_EQUAL_STRING("ABX", sink.typed.c_str());
 }
 
+void test_mode_controller_try_enter_msc_callback_and_drain(void) {
+  ModeController modeCtrl;
+  std::string err;
+
+  // Run mode accepts MSC callback entry and tracks drain.
+  TEST_ASSERT_TRUE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_EQUAL_UINT32(1, modeCtrl.inFlightMscCallbacks());
+  TEST_ASSERT_FALSE(modeCtrl.canCompleteDrain());
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_EQUAL_UINT32(0, modeCtrl.inFlightMscCallbacks());
+  TEST_ASSERT_TRUE(modeCtrl.canCompleteDrain());
+
+  // Transitioning rejects new MSC callbacks without incrementing counter.
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_FALSE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_EQUAL_UINT32(0, modeCtrl.inFlightMscCallbacks());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+
+  // BleEdit rejects MSC callbacks.
+  TEST_ASSERT_FALSE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_EQUAL_UINT32(0, modeCtrl.inFlightMscCallbacks());
+
+  // Return to Run and enter UsbWrite: UsbWrite accepts MSC callbacks and blocks drain until exit.
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::UsbWrite, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_TRUE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_EQUAL_UINT32(1, modeCtrl.inFlightMscCallbacks());
+  modeCtrl.onHostSafeEject();
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_FALSE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_EQUAL_UINT32(1, modeCtrl.inFlightMscCallbacks());
+  TEST_ASSERT_FALSE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_FALSE(modeCtrl.commitTransition(true));
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_TRUE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.publishedMode()));
+
+  // SdFault rejects MSC callbacks.
+  modeCtrl.setSdFault();
+  TEST_ASSERT_FALSE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_EQUAL_UINT32(0, modeCtrl.inFlightMscCallbacks());
+}
+
+void test_confirm_button_rejects_already_expired_run_before_tick(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  ActionDispatcher dispatcher(executor, defaultAppConfig(), 15);
+
+  std::string runId;
+  std::string err;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Expired-Run", 1), 1000, false, runId, err));
+  ActionEvent ev{};
+  TEST_ASSERT_TRUE(dispatcher.tick(1000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton), static_cast<int>(ev.stage));
+
+  // Confirm polled at exact 15 s deadline BEFORE tick() runs must cancel, not confirm.
+  const uint32_t relBefore = sink.releaseAllCount;
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(true, 16000));
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_GREATER_THAN_UINT32(relBefore, sink.releaseAllCount);
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  TEST_ASSERT_TRUE(dispatcher.tick(16000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+  TEST_ASSERT_FALSE(dispatcher.tick(16050, ev));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  // Held-button release polled at exact 15 s deadline must also cancel rather than arming latch.
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Expired-Held", 1), 2000, true, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(false, 17000));
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+
+  // Fresh press 1 ms before deadline (14999 ms elapsed) still confirms normally.
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Just-In-Time", 1), 3000, false, runId, err));
+  TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 17999));
+  TEST_ASSERT_TRUE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Typing),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1104,5 +1192,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_mode_controller_commit_before_publish_and_drain);
   RUN_TEST(test_script_catalog_defaults_and_path_traversal);
   RUN_TEST(test_hid_executor_timing_enter_and_abort);
+  RUN_TEST(test_mode_controller_try_enter_msc_callback_and_drain);
+  RUN_TEST(test_confirm_button_rejects_already_expired_run_before_tick);
   return UNITY_END();
 }

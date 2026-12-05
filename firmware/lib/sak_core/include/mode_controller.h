@@ -1,10 +1,10 @@
 #pragma once
 
-#include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 
-// Pure C++ storage ownership FSM with block-and-drain MSC callback tracking.
+// Pure C++ storage ownership FSM with mutex-synchronized block-and-drain MSC tracking.
 // Zero Arduino or ESP-IDF headers allowed.
 
 enum class DeviceMode {
@@ -19,24 +19,18 @@ const char* deviceModeToString(DeviceMode mode);
 
 class ModeController {
  public:
-  DeviceMode publishedMode() const { return publishedMode_; }
-  DeviceMode targetMode() const { return targetMode_; }
-  bool isTransitioning() const { return transitioning_; }
-  DeviceMode currentState() const {
-    return transitioning_ ? DeviceMode::Transitioning : publishedMode_;
-  }
+  DeviceMode publishedMode() const;
+  DeviceMode targetMode() const;
+  bool isTransitioning() const;
+  DeviceMode currentState() const;
 
-  uint32_t inFlightMscCallbacks() const {
-    return inFlightMscCallbacks_.load(std::memory_order_acquire);
-  }
-  bool hostSafeEjected() const {
-    return hostSafeEjected_.load(std::memory_order_acquire);
-  }
+  uint32_t inFlightMscCallbacks() const;
+  bool hostSafeEjected() const;
 
   void setSdFault();
+  bool tryEnterMscCallback();
   void enterMscCallback();
   void exitMscCallback();
-  bool canAcceptMscIo() const;
 
   void onHostSafeEject();
   void clearHostSafeEject();
@@ -47,9 +41,10 @@ class ModeController {
   bool onBleDisconnectedDuringEdit();
 
  private:
+  mutable std::mutex mu_;
   DeviceMode publishedMode_ = DeviceMode::Run;
   DeviceMode targetMode_ = DeviceMode::Run;
   bool transitioning_ = false;
-  std::atomic<uint32_t> inFlightMscCallbacks_{0};
-  std::atomic<bool> hostSafeEjected_{false};
+  uint32_t inFlightMscCallbacks_ = 0;
+  bool hostSafeEjected_ = false;
 };

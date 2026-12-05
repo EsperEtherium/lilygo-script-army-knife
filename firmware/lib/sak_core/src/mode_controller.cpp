@@ -16,38 +16,78 @@ const char* deviceModeToString(DeviceMode mode) {
   return "SD_FAULT";
 }
 
+DeviceMode ModeController::publishedMode() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return publishedMode_;
+}
+
+DeviceMode ModeController::targetMode() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return targetMode_;
+}
+
+bool ModeController::isTransitioning() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return transitioning_;
+}
+
+DeviceMode ModeController::currentState() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return transitioning_ ? DeviceMode::Transitioning : publishedMode_;
+}
+
+uint32_t ModeController::inFlightMscCallbacks() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return inFlightMscCallbacks_;
+}
+
+bool ModeController::hostSafeEjected() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return hostSafeEjected_;
+}
+
 void ModeController::setSdFault() {
+  std::lock_guard<std::mutex> lock(mu_);
   publishedMode_ = DeviceMode::SdFault;
   targetMode_ = DeviceMode::SdFault;
   transitioning_ = false;
-  hostSafeEjected_.store(false, std::memory_order_release);
+  hostSafeEjected_ = false;
+}
+
+bool ModeController::tryEnterMscCallback() {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (transitioning_ ||
+      (publishedMode_ != DeviceMode::Run && publishedMode_ != DeviceMode::UsbWrite)) {
+    return false;
+  }
+  ++inFlightMscCallbacks_;
+  return true;
 }
 
 void ModeController::enterMscCallback() {
-  inFlightMscCallbacks_.fetch_add(1, std::memory_order_acq_rel);
+  (void)tryEnterMscCallback();
 }
 
 void ModeController::exitMscCallback() {
-  uint32_t cur = inFlightMscCallbacks_.load(std::memory_order_acquire);
-  while (cur > 0 && !inFlightMscCallbacks_.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {
+  std::lock_guard<std::mutex> lock(mu_);
+  if (inFlightMscCallbacks_ > 0) {
+    --inFlightMscCallbacks_;
   }
 }
 
-bool ModeController::canAcceptMscIo() const {
-  return !transitioning_ &&
-         (publishedMode_ == DeviceMode::Run || publishedMode_ == DeviceMode::UsbWrite);
-}
-
 void ModeController::onHostSafeEject() {
-  hostSafeEjected_.store(true, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(mu_);
+  hostSafeEjected_ = true;
 }
 
 void ModeController::clearHostSafeEject() {
-  hostSafeEjected_.store(false, std::memory_order_release);
+  std::lock_guard<std::mutex> lock(mu_);
+  hostSafeEjected_ = false;
 }
 
 bool ModeController::beginTransition(DeviceMode target, bool isRunActive, std::string& err) {
   err.clear();
+  std::lock_guard<std::mutex> lock(mu_);
   if (transitioning_) {
     err = "Mode transition already in progress";
     return false;
@@ -66,12 +106,12 @@ bool ModeController::beginTransition(DeviceMode target, bool isRunActive, std::s
   }
   if (publishedMode_ == DeviceMode::UsbWrite &&
       target != DeviceMode::SdFault &&
-      !hostSafeEjected()) {
+      !hostSafeEjected_) {
     err = "Safely eject drive on PC first";
     return false;
   }
   if (target == DeviceMode::UsbWrite) {
-    clearHostSafeEject();
+    hostSafeEjected_ = false;
   }
 
   transitioning_ = true;
@@ -80,21 +120,23 @@ bool ModeController::beginTransition(DeviceMode target, bool isRunActive, std::s
 }
 
 bool ModeController::canCompleteDrain() const {
-  return inFlightMscCallbacks() == 0;
+  std::lock_guard<std::mutex> lock(mu_);
+  return inFlightMscCallbacks_ == 0;
 }
 
 bool ModeController::commitTransition(bool success) {
+  std::lock_guard<std::mutex> lock(mu_);
   if (!transitioning_) {
     return false;
   }
   if (success) {
-    if (!canCompleteDrain()) {
+    if (inFlightMscCallbacks_ != 0) {
       return false;
     }
     publishedMode_ = targetMode_;
     transitioning_ = false;
     if (publishedMode_ != DeviceMode::UsbWrite) {
-      clearHostSafeEject();
+      hostSafeEjected_ = false;
     }
     return true;
   }
@@ -102,11 +144,12 @@ bool ModeController::commitTransition(bool success) {
   publishedMode_ = DeviceMode::SdFault;
   targetMode_ = DeviceMode::SdFault;
   transitioning_ = false;
-  clearHostSafeEject();
+  hostSafeEjected_ = false;
   return true;
 }
 
 bool ModeController::onBleDisconnectedDuringEdit() {
+  std::lock_guard<std::mutex> lock(mu_);
   if (transitioning_ && targetMode_ == DeviceMode::BleEdit) {
     targetMode_ = DeviceMode::Run;
     return true;

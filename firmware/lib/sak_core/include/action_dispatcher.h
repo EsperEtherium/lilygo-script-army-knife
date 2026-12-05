@@ -97,6 +97,7 @@ class ActionDispatcher {
   const std::string& pendingPreview() const { return pendingPreview_; }
 
  private:
+  bool isConfirmTimedOut(uint32_t nowMs) const;
   void cancelActiveRun(const std::string& reason);
   void queueCurrentEvent();
 
