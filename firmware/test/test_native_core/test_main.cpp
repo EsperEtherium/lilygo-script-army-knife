@@ -9,9 +9,13 @@
 #include <string>
 #include <vector>
 
+#include "action_dispatcher.h"
 #include "app_config.h"
 #include "ble_framing.h"
+#include "hid_executor.h"
+#include "mode_controller.h"
 #include "sak_constants.h"
+#include "script_catalog.h"
 
 namespace {
 
@@ -193,6 +197,72 @@ void runDecoderStepVector(const char* caseName) {
       TEST_FAIL_MESSAGE(("Unknown step action: " + action).c_str());
     }
   }
+}
+
+class RecordingHidSink : public HidSink {
+ public:
+  void writeChar(char c) override { typed.push_back(c); }
+  void sendEnter() override { ++enterCount; }
+  void sendCombo(uint8_t m1, uint8_t m2, uint8_t key) override {
+    combos.push_back({m1, m2, key});
+  }
+  void releaseAll() override { ++releaseAllCount; }
+
+  struct ComboCall {
+    uint8_t m1;
+    uint8_t m2;
+    uint8_t key;
+  };
+
+  std::string typed;
+  uint32_t enterCount = 0;
+  uint32_t releaseAllCount = 0;
+  std::vector<ComboCall> combos;
+};
+
+ActionRequest makeTestLabelRequest(const std::string& label,
+                                   uint32_t sessionId = 1,
+                                   bool appendEnter = false,
+                                   bool allowMultiline = false) {
+  ActionRequest req{};
+  req.actionId = "type_test_label";
+  req.sessionId = sessionId;
+  req.origin = TransportOrigin::BleSingleSession;
+  req.params.push_back({"label", label});
+  req.appendEnter = appendEnter;
+  req.allowMultiline = allowMultiline;
+  return req;
+}
+
+bool pumpMainLoopCommand(SessionCommandQueue& queue,
+                         uint32_t activeSessionId,
+                         ActionDispatcher& dispatcher,
+                         uint32_t nowMs,
+                         bool buttonHeld,
+                         std::string& outRunId,
+                         std::string& outErr) {
+  QueuedCommand cmd{};
+  if (!queue.popIfActive(activeSessionId, cmd)) {
+    return false;
+  }
+  if (cmd.sessionId != activeSessionId) {
+    return false;
+  }
+  JsonDocument doc;
+  const DeserializationError parseErr = deserializeJson(doc, cmd.json);
+  TEST_ASSERT_FALSE_MESSAGE(parseErr.operator bool(), parseErr.c_str());
+  const std::string cmdName = doc["cmd"] | "";
+  if (cmdName == "submit_action") {
+    ActionRequest req{};
+    req.actionId = doc["params"]["actionId"] | "";
+    req.sessionId = cmd.sessionId;
+    req.origin = TransportOrigin::BleSingleSession;
+    req.params.push_back({"label", doc["params"]["label"] | ""});
+    req.appendEnter = doc["params"]["appendEnter"] | false;
+    req.allowMultiline = doc["params"]["allowMultiline"] | false;
+    return dispatcher.submitAction(req, nowMs, buttonHeld, outRunId, outErr);
+  }
+  return false;
 }
 
 }  // namespace
@@ -469,6 +539,546 @@ void test_ble_tx_pacer_bounds_and_pacing(void) {
   TEST_ASSERT_EQUAL_STRING(R"({"event":"e5"})", received[4].c_str());
 }
 
+void test_type_test_label_happy_path_no_enter(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.keyDelayMs = 8;
+  ActionDispatcher dispatcher(executor, cfg, 42);
+
+  std::string runId;
+  std::string err;
+  const ActionRequest req = makeTestLabelRequest("Hello-Dongle-01", 10);
+  TEST_ASSERT_TRUE(dispatcher.submitAction(req, 1000, false, runId, err));
+  TEST_ASSERT_EQUAL_STRING("", err.c_str());
+  TEST_ASSERT_EQUAL_STRING("42-1", runId.c_str());
+  TEST_ASSERT_TRUE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_FALSE(dispatcher.currentStatus().includesAutoUac);
+  TEST_ASSERT_EQUAL_STRING("Hello-Dongle-01", dispatcher.pendingPreview().c_str());
+
+  // Idle ticks before confirm must emit zero keystrokes.
+  ActionEvent ev{};
+  TEST_ASSERT_TRUE(dispatcher.tick(1000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton), static_cast<int>(ev.stage));
+  TEST_ASSERT_FALSE(dispatcher.tick(1500, ev));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, sink.enterCount);
+
+  // Fresh physical press confirms and starts typing.
+  TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 1600));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Typing),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+
+  bool sawCompleted = false;
+  for (uint32_t t = 1600; t <= 2500; t += 8) {
+    if (dispatcher.tick(t, ev)) {
+      if (ev.stage == ActionStage::HidReportsSent) {
+        sawCompleted = true;
+        break;
+      }
+    }
+  }
+  TEST_ASSERT_TRUE(sawCompleted);
+  TEST_ASSERT_EQUAL_STRING("Hello-Dongle-01", sink.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, sink.enterCount);
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(sink.combos.size()));
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, sink.releaseAllCount);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::HidReportsSent),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_EQUAL_UINT8(100, dispatcher.currentStatus().percent);
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+
+  // Second submission mints a distinct runId.
+  std::string runId2;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Second", 10), 2600, false, runId2, err));
+  TEST_ASSERT_EQUAL_STRING("42-2", runId2.c_str());
+}
+
+void test_held_button_must_release_before_confirming(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  ActionDispatcher dispatcher(executor, cfg, 7);
+
+  std::string runId;
+  std::string err;
+  // Button is already held when awaiting_button begins.
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Fresh-Press-Only", 1), 1000, true, runId, err));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+
+  ActionEvent ev{};
+  // Keeping button held must NOT confirm or type.
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(true, 1050));
+  dispatcher.tick(1050, ev);
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(true, 1100));
+  dispatcher.tick(1100, ev);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  // Releasing button clears the held latch without confirming yet.
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(false, 1150));
+  dispatcher.tick(1150, ev);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  // Subsequent fresh press (false -> true) confirms and completes typing.
+  TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 1200));
+  bool done = false;
+  for (uint32_t t = 1200; t <= 2200; t += 8) {
+    if (dispatcher.tick(t, ev) && ev.stage == ActionStage::HidReportsSent) {
+      done = true;
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(done);
+  TEST_ASSERT_EQUAL_STRING("Fresh-Press-Only", sink.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, sink.enterCount);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, sink.releaseAllCount);
+}
+
+void test_queued_submit_action_discarded_on_disconnect_before_dispatch(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  ActionDispatcher dispatcher(executor, defaultAppConfig(), 1);
+  SessionCommandQueue queue;
+
+  const std::string cmdJson =
+      R"({"id":1,"cmd":"submit_action","params":{"actionId":"type_test_label","label":"Should-Not-Type"}})";
+  TEST_ASSERT_TRUE(queue.enqueue(1, cmdJson));
+  TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(queue.size()));
+
+  // Session 1 disconnects before main loop pops the command.
+  queue.discardSession(1);
+  dispatcher.onSessionDisconnected(1);
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.size()));
+
+  // Session 2 connects and main loop pumps queue -> nothing dispatched, nothing in AwaitingButton, nothing typed.
+  std::string runId;
+  std::string err;
+  TEST_ASSERT_FALSE(pumpMainLoopCommand(queue, 2, dispatcher, 1000, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Idle),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  ActionEvent ev{};
+  TEST_ASSERT_FALSE(dispatcher.tick(1010, ev));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  // Even if stale sessionId=1 entry was still in queue, popIfActive(2, ...) rejects & discards it while preserving session 2.
+  TEST_ASSERT_TRUE(queue.enqueue(1, cmdJson));
+  TEST_ASSERT_FALSE(pumpMainLoopCommand(queue, 2, dispatcher, 1100, false, runId, err));
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.size()));
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  // Stale session 1 entry ahead of valid session 2 entry discards stale and pops session 2 only.
+  TEST_ASSERT_TRUE(queue.enqueue(1, R"({"id":9,"cmd":"submit_action","params":{"actionId":"type_test_label","label":"Stale-1"}})"));
+  TEST_ASSERT_TRUE(queue.enqueue(2, R"({"id":10,"cmd":"submit_action","params":{"actionId":"type_test_label","label":"Fresh-2"}})"));
+  QueuedCommand popped{};
+  TEST_ASSERT_TRUE(queue.popIfActive(2, popped));
+  TEST_ASSERT_EQUAL_UINT32(2, popped.sessionId);
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(queue.size()));
+
+  // Queue capacity bound rejects overflow.
+  SessionCommandQueue smallQueue(2);
+  TEST_ASSERT_TRUE(smallQueue.enqueue(1, "{}"));
+  TEST_ASSERT_TRUE(smallQueue.enqueue(1, "{}"));
+  TEST_ASSERT_FALSE(smallQueue.enqueue(1, "{}"));
+}
+
+void test_type_test_label_rejects_multiline_and_oversize(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  ActionDispatcher dispatcher(executor, defaultAppConfig(), 3);
+
+  std::string runId;
+  std::string err;
+
+  // Reject empty label
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("", 1), 100, false, runId, err));
+  TEST_ASSERT_FALSE(err.empty());
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+
+  // Reject \n and \r and embedded \0
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("a\nb", 1), 100, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("a\rb", 1), 100, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest(std::string("a\0b", 3), 1), 100, false, runId, err));
+
+  // Reject non-printable ASCII / UTF-8
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("bad\x1f", 1), 100, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("bad\x7f", 1), 100, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("caf\xc3\xa9", 1), 100, false, runId, err));
+
+  // Reject 65-char label
+  const std::string label65(65, 'A');
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest(label65, 1), 100, false, runId, err));
+
+  // Reject appendEnter = true and allowMultiline = true
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("Valid", 1, true, false), 100, false, runId, err));
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("Valid", 1, false, true), 100, false, runId, err));
+
+  // Reject non-M1 / disallowed actions including send_uac_yes
+  ActionRequest badAction = makeTestLabelRequest("Valid", 1);
+  badAction.actionId = "send_uac_yes";
+  TEST_ASSERT_FALSE(dispatcher.submitAction(badAction, 100, false, runId, err));
+  badAction.actionId = "run_catalog_script";
+  TEST_ASSERT_FALSE(dispatcher.submitAction(badAction, 100, false, runId, err));
+
+  // Reject missing or duplicate label parameter
+  ActionRequest missingLabel{};
+  missingLabel.actionId = "type_test_label";
+  missingLabel.sessionId = 1;
+  TEST_ASSERT_FALSE(dispatcher.submitAction(missingLabel, 100, false, runId, err));
+
+  ActionRequest dupLabel = makeTestLabelRequest("Valid", 1);
+  dupLabel.params.push_back({"label", "Second"});
+  TEST_ASSERT_FALSE(dispatcher.submitAction(dupLabel, 100, false, runId, err));
+
+  // Boundary: exact 64-char printable ASCII label succeeds.
+  const std::string label64(64, 'Z');
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest(label64, 1), 200, false, runId, err));
+  TEST_ASSERT_TRUE(dispatcher.hasActiveRun());
+}
+
+void test_disconnect_during_confirm_and_typing_cancels_no_replay(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.keyDelayMs = 10;
+  ActionDispatcher dispatcher(executor, cfg, 9);
+
+  // Part A: Disconnect during AwaitingButton
+  std::string runId;
+  std::string err;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Await-Cancel", 1), 1000, false, runId, err));
+  ActionEvent ev{};
+  TEST_ASSERT_TRUE(dispatcher.tick(1000, ev));
+
+  dispatcher.onSessionDisconnected(1);
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, sink.releaseAllCount);
+  TEST_ASSERT_TRUE(dispatcher.tick(1010, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+
+  // Subsequent button press or reconnect ticks must not confirm or replay.
+  TEST_ASSERT_FALSE(dispatcher.updateConfirmButton(true, 1050));
+  TEST_ASSERT_FALSE(dispatcher.tick(1100, ev));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+
+  // Part B: Disconnect mid-Typing
+  const uint32_t releaseBeforeTyping = sink.releaseAllCount;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Typing-Cancel-Long-Text", 2), 2000, false, runId, err));
+  TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 2010));
+  // Tick only a few characters (not enough to finish 23 chars at 10ms).
+  for (uint32_t t = 2010; t <= 2050; t += 10) {
+    dispatcher.tick(t, ev);
+  }
+  const size_t typedAtDisconnect = sink.typed.size();
+  TEST_ASSERT_GREATER_THAN_UINT32(0, static_cast<uint32_t>(typedAtDisconnect));
+  TEST_ASSERT_LESS_THAN_UINT32(23, static_cast<uint32_t>(typedAtDisconnect));
+
+  // Unrelated session disconnect must not cancel session 2.
+  dispatcher.onSessionDisconnected(99);
+  TEST_ASSERT_TRUE(dispatcher.hasActiveRun());
+
+  // Disconnecting owning session 2 immediately calls releaseAll() and cancels remaining chars.
+  dispatcher.onSessionDisconnected(2);
+  TEST_ASSERT_GREATER_THAN_UINT32(releaseBeforeTyping, sink.releaseAllCount);
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_TRUE(dispatcher.tick(2060, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+
+  // Further ticks after reconnect never type remaining chars.
+  for (uint32_t t = 2070; t <= 2600; t += 10) {
+    TEST_ASSERT_FALSE(dispatcher.tick(t, ev));
+  }
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(typedAtDisconnect), static_cast<uint32_t>(sink.typed.size()));
+}
+
+void test_single_run_lock_and_physical_abort(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.keyDelayMs = 10;
+  ActionDispatcher dispatcher(executor, cfg, 11);
+
+  std::string runId1;
+  std::string runId2;
+  std::string err;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Busy-Label-1234567890", 1), 1000, false, runId1, err));
+
+  // Concurrent submit while AwaitingButton must be rejected.
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("Second", 1), 1020, false, runId2, err));
+  TEST_ASSERT_FALSE(err.empty());
+  TEST_ASSERT_EQUAL_STRING("", runId2.c_str());
+
+  // Confirm and tick mid-typing, verify concurrent submit still rejected.
+  TEST_ASSERT_TRUE(dispatcher.updateConfirmButton(true, 1050));
+  ActionEvent ev{};
+  dispatcher.tick(1050, ev);
+  dispatcher.tick(1060, ev);
+  TEST_ASSERT_FALSE(dispatcher.submitAction(makeTestLabelRequest("Third", 1), 1065, false, runId2, err));
+  const size_t typedBeforeAbort = sink.typed.size();
+  TEST_ASSERT_GREATER_THAN_UINT32(0, static_cast<uint32_t>(typedBeforeAbort));
+  TEST_ASSERT_LESS_THAN_UINT32(21, static_cast<uint32_t>(typedBeforeAbort));
+
+  // Mismatched runId abort must not abort active run.
+  TEST_ASSERT_FALSE(dispatcher.abortRun("11-999", "Wrong id"));
+  TEST_ASSERT_TRUE(dispatcher.hasActiveRun());
+
+  // Physical abort (empty runId) immediately aborts and calls releaseAll().
+  const uint32_t releaseBeforeAbort = sink.releaseAllCount;
+  TEST_ASSERT_TRUE(dispatcher.abortRun("", "Physical button abort"));
+  TEST_ASSERT_GREATER_THAN_UINT32(releaseBeforeAbort, sink.releaseAllCount);
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_TRUE(dispatcher.tick(1070, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+  for (uint32_t t = 1080; t <= 1500; t += 10) {
+    TEST_ASSERT_FALSE(dispatcher.tick(t, ev));
+  }
+  TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(typedBeforeAbort), static_cast<uint32_t>(sink.typed.size()));
+
+  // 15 s AwaitingButton timeout transitions to Aborted + releaseAll().
+  const uint32_t releaseBeforeTimeout = sink.releaseAllCount;
+  TEST_ASSERT_TRUE(dispatcher.submitAction(makeTestLabelRequest("Timeout-Test", 1), 5000, false, runId2, err));
+  TEST_ASSERT_TRUE(dispatcher.tick(5000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::AwaitingButton), static_cast<int>(ev.stage));
+  TEST_ASSERT_FALSE(dispatcher.tick(19999, ev));
+  TEST_ASSERT_TRUE(dispatcher.hasActiveRun());
+  TEST_ASSERT_TRUE(dispatcher.tick(20000, ev));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted), static_cast<int>(ev.stage));
+  TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
+  TEST_ASSERT_GREATER_THAN_UINT32(releaseBeforeTimeout, sink.releaseAllCount);
+}
+
+void test_mode_controller_commit_before_publish_and_drain(void) {
+  ModeController modeCtrl;
+  std::string err;
+
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.isTransitioning());
+
+  // Cannot transition while an action is active.
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::BleEdit, true, err));
+  TEST_ASSERT_FALSE(err.empty());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.publishedMode()));
+
+  // Enter an MSC callback, then begin transition to BleEdit.
+  modeCtrl.enterMscCallback();
+  TEST_ASSERT_EQUAL_UINT32(1, modeCtrl.inFlightMscCallbacks());
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit), static_cast<int>(modeCtrl.targetMode()));
+  // Published mode MUST stay Run during Transitioning.
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.canCompleteDrain());
+  // Refuses commit(true) until MSC callbacks drain to 0.
+  TEST_ASSERT_FALSE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.publishedMode()));
+
+  // Drain finishes -> commitTransition(true) publishes BleEdit.
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_EQUAL_UINT32(0, modeCtrl.inFlightMscCallbacks());
+  TEST_ASSERT_TRUE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_FALSE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit), static_cast<int>(modeCtrl.publishedMode()));
+
+  // BLE disconnect during BleEdit initiates return to Run, published stays BleEdit until commit(true/false).
+  TEST_ASSERT_TRUE(modeCtrl.onBleDisconnectedDuringEdit());
+  TEST_ASSERT_TRUE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.targetMode()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit), static_cast<int>(modeCtrl.publishedMode()));
+  // Failed remount enters SdFault.
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(false));
+  TEST_ASSERT_FALSE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::SdFault), static_cast<int>(modeCtrl.publishedMode()));
+
+  // Recovery SdFault -> Run -> UsbWrite -> safe-eject check -> Run.
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::UsbWrite, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_FALSE(modeCtrl.hostSafeEjected());
+  TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  modeCtrl.onHostSafeEject();
+  TEST_ASSERT_TRUE(modeCtrl.hostSafeEjected());
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::Run, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run), static_cast<int>(modeCtrl.publishedMode()));
+}
+
+void test_script_catalog_defaults_and_path_traversal(void) {
+  // Extension defaults (autoApproveUac MUST default false).
+  const ScriptEntry ps1 = makeDefaultScriptEntry("win-net-diag.ps1", 1200);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(TargetOs::Windows), static_cast<int>(ps1.os));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ExecMode::Drive), static_cast<int>(ps1.mode));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ShellOpenMode::RunDialog), static_cast<int>(ps1.openShell));
+  TEST_ASSERT_FALSE(ps1.admin);
+  TEST_ASSERT_FALSE(ps1.autoApproveUac);
+  TEST_ASSERT_TRUE(ps1.confirmButton);
+  TEST_ASSERT_EQUAL_UINT32(1200, ps1.sizeBytes);
+
+  const ScriptEntry sh = makeDefaultScriptEntry("linux-net-diag.sh", 640);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(TargetOs::Linux), static_cast<int>(sh.os));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ExecMode::HidB64), static_cast<int>(sh.mode));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ShellOpenMode::TerminalShortcut), static_cast<int>(sh.openShell));
+  TEST_ASSERT_FALSE(sh.autoApproveUac);
+
+  const ScriptEntry txt = makeDefaultScriptEntry("sample-readme.txt", 256);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(TargetOs::Any), static_cast<int>(txt.os));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ExecMode::HidRaw), static_cast<int>(txt.mode));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ShellOpenMode::ActiveWindow), static_cast<int>(txt.openShell));
+  TEST_ASSERT_FALSE(txt.autoApproveUac);
+
+  // Supported script extensions (case-insensitive) & rejection of .json / traversal.
+  TEST_ASSERT_TRUE(isSupportedScriptFile("win-net-diag.PS1"));
+  TEST_ASSERT_TRUE(isSupportedScriptFile("run.bat"));
+  TEST_ASSERT_TRUE(isSupportedScriptFile("run.CMD"));
+  TEST_ASSERT_TRUE(isSupportedScriptFile("setup.sh"));
+  TEST_ASSERT_TRUE(isSupportedScriptFile("note.txt"));
+  TEST_ASSERT_FALSE(isSupportedScriptFile("win-net-diag.json"));
+  TEST_ASSERT_FALSE(isSupportedScriptFile("../evil.ps1"));
+  TEST_ASSERT_FALSE(isSupportedScriptFile(".hidden.ps1"));
+
+  // Safe editable path checks.
+  TEST_ASSERT_TRUE(isSafeEditablePath("/config.json"));
+  TEST_ASSERT_TRUE(isSafeEditablePath("/scripts/win-net-diag.ps1"));
+  TEST_ASSERT_TRUE(isSafeEditablePath("/scripts/win-net-diag.json"));
+  TEST_ASSERT_TRUE(isSafeEditablePath("/scripts/README.TXT"));
+
+  TEST_ASSERT_FALSE(isSafeEditablePath(""));
+  TEST_ASSERT_FALSE(isSafeEditablePath("../config.json"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/../../x.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("\\scripts\\x.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/sub/x.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/a\\b.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/.hidden.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/-flag.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/foo..bar.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/payload.exe"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/x.ps1.tmp"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/.scriptknife-media.json"));
+
+  // Sidecar atomic swap & malformed JSON preservation.
+  ScriptEntry entry = makeDefaultScriptEntry("win-net-diag.ps1", 1024);
+  std::string err;
+  const std::string badSidecar = R"({"name": "Corrupt", "admin": true, )";
+  TEST_ASSERT_FALSE(applySidecarJson(entry, badSidecar, err));
+  TEST_ASSERT_FALSE(err.empty());
+  TEST_ASSERT_FALSE(entry.admin);
+  TEST_ASSERT_FALSE(entry.autoApproveUac);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(TargetOs::Windows), static_cast<int>(entry.os));
+
+  // Invalid enum in sidecar must also preserve defaults cleanly (no partial mutation).
+  const std::string badEnumSidecar = R"({"name": "Changed", "os": "macos"})";
+  TEST_ASSERT_FALSE(applySidecarJson(entry, badEnumSidecar, err));
+  TEST_ASSERT_NOT_EQUAL(0, entry.name.compare("Changed"));
+
+  // Valid sidecar overrides fields and parses params cleanly.
+  const std::string goodSidecar = R"({
+    "name": "Windows Net Diag",
+    "description": "Collects IP and DNS status",
+    "os": "windows",
+    "mode": "drive",
+    "openShell": "run_dialog",
+    "admin": false,
+    "keepOpen": true,
+    "confirmButton": true,
+    "params": [
+      {
+        "name": "InterfaceAlias",
+        "label": "NIC Name",
+        "type": "text",
+        "defaultValue": "Ethernet",
+        "placeholder": "Ethernet",
+        "required": true
+      }
+    ]
+  })";
+  TEST_ASSERT_TRUE(applySidecarJson(entry, goodSidecar, err));
+  TEST_ASSERT_EQUAL_STRING("Windows Net Diag", entry.name.c_str());
+  TEST_ASSERT_FALSE(entry.autoApproveUac);
+  TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(entry.params.size()));
+  TEST_ASSERT_EQUAL_STRING("InterfaceAlias", entry.params[0].name.c_str());
+  TEST_ASSERT_TRUE(entry.params[0].required);
+
+  // Catalog serialization produces valid JSON array with entry details.
+  const std::string catalogJson = serializeCatalogJson({entry});
+  JsonDocument catDoc;
+  TEST_ASSERT_FALSE(deserializeJson(catDoc, catalogJson).operator bool());
+  TEST_ASSERT_TRUE(catDoc.is<JsonArrayConst>());
+  TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(catDoc.as<JsonArrayConst>().size()));
+  TEST_ASSERT_EQUAL_STRING("win-net-diag.ps1", catDoc[0]["filename"].as<const char*>());
+  TEST_ASSERT_FALSE(catDoc[0]["autoApproveUac"].as<bool>());
+}
+
+void test_hid_executor_timing_enter_and_abort(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+
+  TEST_ASSERT_FALSE(executor.isActive());
+  TEST_ASSERT_EQUAL_UINT8(0, executor.percent());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Idle),
+                        static_cast<int>(executor.tick(100)));
+
+  // Reject multiline/empty without enter.
+  TEST_ASSERT_FALSE(executor.startSingleLine("", false, 8, 100));
+  TEST_ASSERT_FALSE(executor.startSingleLine("a\nb", false, 8, 100));
+  TEST_ASSERT_FALSE(executor.startSingleLine("a\rb", false, 8, 100));
+
+  // Start single line with appendEnter = true and keyDelayMs = 10.
+  TEST_ASSERT_TRUE(executor.startSingleLine("AB", true, 10, 1000));
+  TEST_ASSERT_TRUE(executor.isActive());
+  // Concurrent start must fail.
+  TEST_ASSERT_FALSE(executor.startSingleLine("CD", false, 10, 1000));
+
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Running),
+                        static_cast<int>(executor.tick(1000)));
+  TEST_ASSERT_EQUAL_STRING("A", sink.typed.c_str());
+
+  // Before 10ms elapsed -> still only "A".
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Running),
+                        static_cast<int>(executor.tick(1009)));
+  TEST_ASSERT_EQUAL_STRING("A", sink.typed.c_str());
+
+  // At 1010 -> "B".
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Running),
+                        static_cast<int>(executor.tick(1010)));
+  TEST_ASSERT_EQUAL_STRING("AB", sink.typed.c_str());
+  TEST_ASSERT_EQUAL_UINT32(0, sink.enterCount);
+
+  // At 1020 -> sendEnter() + releaseAll() + Completed!
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Completed),
+                        static_cast<int>(executor.tick(1020)));
+  TEST_ASSERT_EQUAL_UINT32(1, sink.enterCount);
+  TEST_ASSERT_GREATER_OR_EQUAL_UINT32(1, sink.releaseAllCount);
+  TEST_ASSERT_FALSE(executor.isActive());
+  TEST_ASSERT_EQUAL_UINT8(100, executor.percent());
+
+  // Abort mid-run immediately stops and calls releaseAll().
+  const uint32_t relBefore = sink.releaseAllCount;
+  TEST_ASSERT_TRUE(executor.startSingleLine("XYZ", false, 10, 2000));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Running),
+                        static_cast<int>(executor.tick(2000)));
+  executor.abort();
+  TEST_ASSERT_FALSE(executor.isActive());
+  TEST_ASSERT_GREATER_THAN_UINT32(relBefore, sink.releaseAllCount);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(HidExecutor::TickResult::Idle),
+                        static_cast<int>(executor.tick(2020)));
+  TEST_ASSERT_EQUAL_STRING("ABX", sink.typed.c_str());
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -485,5 +1095,14 @@ int main(int argc, char** argv) {
   RUN_TEST(test_ble_framing_start_mid_message_and_mismatched_msgid);
   RUN_TEST(test_app_config_defaults_and_clamping);
   RUN_TEST(test_ble_tx_pacer_bounds_and_pacing);
+  RUN_TEST(test_type_test_label_happy_path_no_enter);
+  RUN_TEST(test_held_button_must_release_before_confirming);
+  RUN_TEST(test_queued_submit_action_discarded_on_disconnect_before_dispatch);
+  RUN_TEST(test_type_test_label_rejects_multiline_and_oversize);
+  RUN_TEST(test_disconnect_during_confirm_and_typing_cancels_no_replay);
+  RUN_TEST(test_single_run_lock_and_physical_abort);
+  RUN_TEST(test_mode_controller_commit_before_publish_and_drain);
+  RUN_TEST(test_script_catalog_defaults_and_path_traversal);
+  RUN_TEST(test_hid_executor_timing_enter_and_abort);
   return UNITY_END();
 }
