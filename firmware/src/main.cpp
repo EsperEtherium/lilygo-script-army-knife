@@ -486,12 +486,25 @@ void setup() {
 }
 
 void loop() {
-  const uint32_t nowMs = static_cast<uint32_t>(millis());
+  const uint32_t bleTickMs = static_cast<uint32_t>(millis());
 
   // 1. Drain pending disconnects FIRST, then dispatch active-session commands,
   //    check RX timeout, expire pairing window, and pace at most 1 TX chunk.
-  gBleService.tick(nowMs);
+  gBleService.tick(bleTickMs);
   gBleService.drainPendingDisconnects();
+
+  // Re-sample millis() after tick() so any ActionDispatcher::submitAction()
+  // executed during command dispatch never holds an awaitingStartedMs_ ahead
+  // of loop()'s nowMs.
+  uint32_t nowMs = static_cast<uint32_t>(millis());
+  if (static_cast<int32_t>(bleTickMs - nowMs) > 0) {
+    nowMs = bleTickMs;
+  }
+  if (gDispatcher &&
+      gDispatcher->currentStatus().stage == ActionStage::AwaitingButton &&
+      static_cast<int32_t>(nowMs - gAwaitingButtonStartedMs) < 0) {
+    nowMs = gAwaitingButtonStartedMs;
+  }
 
   uint8_t bondResetCountdown = 0;
 

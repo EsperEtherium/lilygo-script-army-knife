@@ -53,6 +53,7 @@ class BleService::ServerCallbacks : public NimBLEServerCallbacks {
             (owner_->nextSessionId_ + 1U == 0U) ? 1U : (owner_->nextSessionId_ + 1U);
         owner_->activeSessionId_.store(owner_->nextSessionId_, std::memory_order_release);
         owner_->connAuthenticatedAndBonded_.store(false, std::memory_order_release);
+        owner_->rxSubscribed_.store(false, std::memory_order_release);
         owner_->decoder_.reset();
         owner_->txPacer_.clearOnDisconnect();
       }
@@ -77,6 +78,7 @@ class BleService::ServerCallbacks : public NimBLEServerCallbacks {
     owner_->connected_ = false;
     owner_->activeConnHandle_ = BLE_HS_CONN_HANDLE_NONE;
     owner_->connAuthenticatedAndBonded_.store(false, std::memory_order_release);
+    owner_->rxSubscribed_.store(false, std::memory_order_release);
     owner_->activeSessionId_.store(0, std::memory_order_release);
     owner_->currentPasskey_.store(0, std::memory_order_release);
     owner_->rejectAuthThisConn_ = false;
@@ -96,10 +98,10 @@ class BleService::ServerCallbacks : public NimBLEServerCallbacks {
       return 0;
     }
 
-    const uint32_t nowMs = static_cast<uint32_t>(millis());
     uint16_t connToDisconnect = BLE_HS_CONN_HANDLE_NONE;
     {
       std::lock_guard<std::mutex> lock(owner_->mu_);
+      const uint32_t nowMs = static_cast<uint32_t>(millis());
       owner_->expirePairingWindowLocked(nowMs);
       if (!owner_->connected_ || !owner_->isPairingWindowActiveLocked(nowMs)) {
         owner_->rejectAuthThisConn_ = true;
@@ -177,13 +179,15 @@ class BleService::CharCallbacks : public NimBLECharacteristicCallbacks {
       return;
     }
 
-    const uint32_t nowMs = static_cast<uint32_t>(millis());
     const NimBLEAttValue val = pCharacteristic->getValue();
 
     bool shouldDisconnect = false;
     uint16_t connHandle = desc->conn_handle;
     {
       std::lock_guard<std::mutex> lock(owner_->mu_);
+      // Sample millis() after acquiring mu_ so tick() under mu_ cannot observe
+      // an earlier timestamp than lastChunkMs_ and underflow unsigned subtraction.
+      const uint32_t rxNowMs = static_cast<uint32_t>(millis());
       if (!owner_->connected_ ||
           desc->conn_handle != owner_->activeConnHandle_ ||
           !owner_->connAuthenticatedAndBonded_.load(std::memory_order_acquire) ||
@@ -198,7 +202,7 @@ class BleService::CharCallbacks : public NimBLECharacteristicCallbacks {
           std::string decodedMsg;
           FrameErrorCode frameErr = FrameErrorCode::None;
           const FrameFeedStatus status = owner_->decoder_.feed(
-              val.data(), val.size(), nowMs, decodedMsg, frameErr);
+              val.data(), val.size(), rxNowMs, decodedMsg, frameErr);
           if (status == FrameFeedStatus::Complete) {
             (void)owner_->cmdQueue_.enqueue(sid, std::move(decodedMsg));
           } else if (status == FrameFeedStatus::Error) {
@@ -220,6 +224,10 @@ class BleService::CharCallbacks : public NimBLECharacteristicCallbacks {
       return;
     }
     if (subValue == 0U) {
+      std::lock_guard<std::mutex> lock(owner_->mu_);
+      if (owner_->connected_ && desc->conn_handle == owner_->activeConnHandle_) {
+        owner_->rxSubscribed_.store(false, std::memory_order_release);
+      }
       return;
     }
 
@@ -234,6 +242,8 @@ class BleService::CharCallbacks : public NimBLECharacteristicCallbacks {
       } else if (desc->sec_state.encrypted != 0 && !isAuthorizedConnDesc(*desc)) {
         shouldDisconnect = true;
         shouldDeleteBond = (desc->sec_state.bonded != 0);
+      } else {
+        owner_->rxSubscribed_.store(true, std::memory_order_release);
       }
     }
 
@@ -298,6 +308,7 @@ void BleService::begin(const std::string& deviceName, Callbacks cbs) {
 }
 
 void BleService::openPairingWindow(uint32_t nowMs, uint32_t durationMs) {
+  bool isConnected = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     pairingWindowOpen_ = true;
@@ -305,9 +316,10 @@ void BleService::openPairingWindow(uint32_t nowMs, uint32_t durationMs) {
     pairingWindowDurationMs_ = durationMs;
     currentPasskey_.store(0, std::memory_order_release);
     pendingPasskeyNotice_ = false;
+    isConnected = connected_;
   }
 
-  if (pServer_ != nullptr && pServer_->getConnectedCount() == 0 &&
+  if (!isConnected && pServer_ != nullptr &&
       !NimBLEDevice::getAdvertising()->isAdvertising()) {
     NimBLEDevice::startAdvertising();
   }
@@ -400,13 +412,28 @@ void BleService::queueEventJson(const std::string& json) {
 
 void BleService::clearAllBonds() {
   uint16_t connToDrop = BLE_HS_CONN_HANDLE_NONE;
+  bool wasConnected = false;
   {
     std::lock_guard<std::mutex> lock(mu_);
     pairingWindowOpen_ = false;
     currentPasskey_.store(0, std::memory_order_release);
     pendingPasskeyNotice_ = false;
-    if (connected_ && activeConnHandle_ != BLE_HS_CONN_HANDLE_NONE) {
-      connToDrop = activeConnHandle_;
+    wasConnected = connected_;
+    if (connected_) {
+      // Immediately block further RX writes and TX notifications until async
+      // onDisconnect completes and queues the session disconnect event.
+      rejectAuthThisConn_ = true;
+      connAuthenticatedAndBonded_.store(false, std::memory_order_release);
+      rxSubscribed_.store(false, std::memory_order_release);
+      decoder_.reset();
+      txPacer_.clearOnDisconnect();
+      const uint32_t sid = activeSessionId_.load(std::memory_order_acquire);
+      if (sid != 0U) {
+        cmdQueue_.discardSession(sid);
+      }
+      if (activeConnHandle_ != BLE_HS_CONN_HANDLE_NONE) {
+        connToDrop = activeConnHandle_;
+      }
     }
   }
 
@@ -416,7 +443,7 @@ void BleService::clearAllBonds() {
 
   NimBLEDevice::deleteAllBonds();
 
-  if (pServer_ != nullptr && pServer_->getConnectedCount() == 0 &&
+  if (!wasConnected && pServer_ != nullptr &&
       !NimBLEDevice::getAdvertising()->isAdvertising()) {
     NimBLEDevice::startAdvertising();
   }
@@ -452,9 +479,15 @@ void BleService::tick(uint32_t nowMs) {
   std::function<void(uint32_t)> onPasskeyCb;
   std::function<void(uint32_t, const std::string&)> onCommandCb;
   uint16_t idleConnToDrop = BLE_HS_CONN_HANDLE_NONE;
+  uint32_t rxNowMs = nowMs;
   {
     std::lock_guard<std::mutex> lock(mu_);
-    expirePairingWindowLocked(nowMs);
+    rxNowMs = static_cast<uint32_t>(millis());
+    if (static_cast<int32_t>(nowMs - rxNowMs) > 0) {
+      rxNowMs = nowMs;
+    }
+
+    expirePairingWindowLocked(rxNowMs);
 
     if (pendingPasskeyNotice_) {
       pendingPasskeyNotice_ = false;
@@ -464,15 +497,15 @@ void BleService::tick(uint32_t nowMs) {
 
     if (connected_ &&
         !connAuthenticatedAndBonded_.load(std::memory_order_acquire) &&
-        !isPairingWindowActiveLocked(nowMs)) {
-      const int32_t idleMs = static_cast<int32_t>(nowMs - connectStartedMs_);
+        !isPairingWindowActiveLocked(rxNowMs)) {
+      const int32_t idleMs = static_cast<int32_t>(rxNowMs - connectStartedMs_);
       if (idleMs >= static_cast<int32_t>(kUnauthIdleTimeoutMs)) {
         idleConnToDrop = activeConnHandle_;
       }
     }
 
     FrameErrorCode timeoutErr = FrameErrorCode::None;
-    if (decoder_.checkTimeout(nowMs, timeoutErr)) {
+    if (decoder_.checkTimeout(rxNowMs, timeoutErr)) {
       enqueueFrameErrorLocked(timeoutErr);
     }
 
@@ -529,21 +562,27 @@ void BleService::tick(uint32_t nowMs) {
     }
   }
 
-  if (txConnHandle != BLE_HS_CONN_HANDLE_NONE) {
+  if (txConnHandle != BLE_HS_CONN_HANDLE_NONE &&
+      pRxChar_ != nullptr &&
+      rxSubscribed_.load(std::memory_order_acquire)) {
     ble_gap_conn_desc desc{};
     if (ble_gap_conn_find(txConnHandle, &desc) == 0 && isAuthorizedConnDesc(desc)) {
       std::vector<uint8_t> chunk;
       bool popped = false;
       {
         std::lock_guard<std::mutex> lock(mu_);
+        const uint32_t txNowMs = static_cast<uint32_t>(millis());
+        const uint32_t effectiveTxMs =
+            (static_cast<int32_t>(nowMs - txNowMs) > 0) ? nowMs : txNowMs;
         if (connected_ &&
             activeConnHandle_ == txConnHandle &&
             connAuthenticatedAndBonded_.load(std::memory_order_acquire) &&
+            rxSubscribed_.load(std::memory_order_acquire) &&
             !rejectAuthThisConn_) {
-          popped = txPacer_.popNextChunk(nowMs, chunk);
+          popped = txPacer_.popNextChunk(effectiveTxMs, chunk);
         }
       }
-      if (popped && !chunk.empty() && pRxChar_ != nullptr && pRxChar_->getSubscribedCount() > 0) {
+      if (popped && !chunk.empty()) {
         pRxChar_->notify(chunk.data(), chunk.size(), true);
       }
     }

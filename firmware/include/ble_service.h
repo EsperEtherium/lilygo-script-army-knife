@@ -75,6 +75,7 @@ class BleService {
 
   std::atomic<uint32_t> activeSessionId_{0};
   std::atomic<bool> connAuthenticatedAndBonded_{false};
+  std::atomic<bool> rxSubscribed_{false};
   std::atomic<uint32_t> currentPasskey_{0};
   std::atomic<bool> hasPendingDisconnect_{false};
 
