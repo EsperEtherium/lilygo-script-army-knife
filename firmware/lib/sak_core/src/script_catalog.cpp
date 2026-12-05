@@ -342,8 +342,11 @@ bool applySidecarJson(ScriptEntry& entry, const std::string& json, std::string& 
     return false;
   }
 
-  // Auto-UAC may never remain enabled for non-Windows or non-admin entries.
-  if (!candidate.admin || candidate.os != TargetOs::Windows) {
+  // Auto-UAC may only remain enabled for Windows admin drive-mode run_dialog entries.
+  if (!(candidate.admin &&
+        candidate.os == TargetOs::Windows &&
+        candidate.mode == ExecMode::Drive &&
+        candidate.openShell == ShellOpenMode::RunDialog)) {
     candidate.autoApproveUac = false;
   }
 

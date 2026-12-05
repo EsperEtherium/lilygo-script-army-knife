@@ -641,7 +641,10 @@ std::string handleSubmitAction(uint32_t cmdId,
         cmdId, "UNSUPPORTED_ACTION", "Action not allowlisted: " + actionId);
   }
 
-  const bool wasBusy = gDispatcher->hasActiveRun();
+  if (gDispatcher->hasActiveRun()) {
+    return makeErrorResponseJson(cmdId, "BUSY", "Another action is already in progress");
+  }
+
   std::string runId;
   std::string err;
   bool submitted = false;
@@ -707,8 +710,7 @@ std::string handleSubmitAction(uint32_t cmdId,
 
   if (!submitted) {
     const char* errCode =
-        wasBusy ? "BUSY"
-                : (err == "USB HID not ready" ? "HID_NOT_READY" : "INVALID_PARAMS");
+        (err == "USB HID not ready") ? "HID_NOT_READY" : "INVALID_PARAMS";
     return makeErrorResponseJson(cmdId, errCode, err);
   }
 

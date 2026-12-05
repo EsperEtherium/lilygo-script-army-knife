@@ -177,7 +177,8 @@ HidExecutor::TickResult HidExecutor::tick(uint32_t nowMs) {
           nextActionMs_ = nowMs + static_cast<uint32_t>(uacDelayMs_);
         } else {
           phase_ = Phase::WaitCmdReady;
-          nextActionMs_ = nowMs + static_cast<uint32_t>(cmdReadyDelayMs_);
+          nextActionMs_ = nowMs + static_cast<uint32_t>(uacDelayMs_) +
+                          static_cast<uint32_t>(cmdReadyDelayMs_);
         }
       } else {
         sink_.sendEnter();

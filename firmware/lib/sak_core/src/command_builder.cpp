@@ -40,6 +40,10 @@ bool isSafePsParamName(const std::string& name) {
   if (name.empty() || name.size() > 64U) {
     return false;
   }
+  const unsigned char first = static_cast<unsigned char>(name.front());
+  if (std::isalpha(first) == 0 && name.front() != '_') {
+    return false;
+  }
   for (char ch : name) {
     const unsigned char uch = static_cast<unsigned char>(ch);
     if (std::isalnum(uch) == 0 && ch != '_' && ch != '-') {
@@ -490,9 +494,9 @@ bool buildExecutionCommand(const ScriptEntry& entry,
       const std::string locatorB64 = encodeUtf16LeBase64(psLocator);
 
       std::string cmd = envPrefix;
-      cmd += "for /f \"usebackq delims=\" %D in (`powershell -NoLogo -NoProfile -EncodedCommand ";
+      cmd += "for /f \"usebackq delims=\" %D in (`powershell -NoLogo -NoProfile -EncodedCommand \"";
       cmd += locatorB64;
-      cmd += "`) do @if exist \"%Dscripts\\";
+      cmd += "\"`) do @if exist \"%Dscripts\\";
       cmd += entry.filename;
       cmd += "\" call \"%Dscripts\\";
       cmd += entry.filename;
@@ -546,9 +550,15 @@ bool buildExecutionCommand(const ScriptEntry& entry,
         "f=$(mktemp) && trap 'rm -f \"$f\"' EXIT && chmod 700 \"$f\" && printf '%s' '";
     cmd += b64;
     cmd += "' | base64 -d > \"$f\" && ";
-    cmd += envExports;
     if (entry.admin) {
-      cmd += "sudo ";
+      if (!envExports.empty()) {
+        cmd += "sudo env ";
+        cmd += envExports;
+      } else {
+        cmd += "sudo ";
+      }
+    } else {
+      cmd += envExports;
     }
     cmd += "\"$f\"";
 

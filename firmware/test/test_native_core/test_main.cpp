@@ -1636,11 +1636,47 @@ void test_command_builder_win_ps1_marker_and_no_bypass(void) {
                                           err));
   TEST_ASSERT_FALSE(err.empty());
 
-  // Execute the built admin script with autoApproveUac=false -> emits 0 Alt+Y.
+  // Leading '-' or digit PowerShell parameter names rejected.
+  {
+    ScriptEntry badDash = makeDefaultScriptEntry("win-net-diag.ps1", 512);
+    ScriptParam p{};
+    p.name = "-BadFlag";
+    p.required = true;
+    badDash.params = {p};
+    TEST_ASSERT_FALSE(buildExecutionCommand(badDash,
+                                            cfg,
+                                            {{"-BadFlag", "val"}},
+                                            "",
+                                            true,
+                                            false,
+                                            TransportOrigin::BleSingleSession,
+                                            built,
+                                            err));
+    TEST_ASSERT_FALSE(err.empty());
+
+    ScriptEntry badDigit = makeDefaultScriptEntry("win-net-diag.ps1", 512);
+    ScriptParam p2{};
+    p2.name = "1BadName";
+    p2.required = true;
+    badDigit.params = {p2};
+    TEST_ASSERT_FALSE(buildExecutionCommand(badDigit,
+                                            cfg,
+                                            {{"1BadName", "val"}},
+                                            "",
+                                            true,
+                                            false,
+                                            TransportOrigin::BleSingleSession,
+                                            built,
+                                            err));
+    TEST_ASSERT_FALSE(err.empty());
+  }
+
+  // Execute the built admin script with autoApproveUac=false -> waits uacDelayMs + cmdReadyDelayMs, emits 0 Alt+Y.
   RecordingHidSink sink;
   HidExecutor executor(sink);
   cfg.keyDelayMs = 2;
   cfg.shellDelayMs = 100;
+  cfg.uacDelayMs = 500;
   cfg.cmdReadyDelayMs = 100;
   TEST_ASSERT_TRUE(buildExecutionCommand(entry,
                                          cfg,
@@ -1652,14 +1688,29 @@ void test_command_builder_win_ps1_marker_and_no_bypass(void) {
                                          built,
                                          err));
   TEST_ASSERT_TRUE(executor.startBuiltCommand(built, cfg, 1000));
+  uint32_t submitElevationMs = 0;
+  uint32_t typingStartMs = 0;
   bool finished = false;
   for (uint32_t t = 1000; t <= 10000; t += 2) {
-    if (executor.tick(t) == HidExecutor::TickResult::Completed) {
+    const uint32_t elevBefore =
+        countCombos(sink, SAK_KEY_LEFT_CTRL, SAK_KEY_LEFT_SHIFT, SAK_KEY_RETURN);
+    const HidExecutor::TickResult tr = executor.tick(t);
+    const uint32_t elevAfter =
+        countCombos(sink, SAK_KEY_LEFT_CTRL, SAK_KEY_LEFT_SHIFT, SAK_KEY_RETURN);
+    if (elevBefore == 0 && elevAfter == 1) {
+      submitElevationMs = t;
+    }
+    if (tr == HidExecutor::TickResult::StageChanged) {
+      typingStartMs = t;
+    }
+    if (tr == HidExecutor::TickResult::Completed) {
       finished = true;
       break;
     }
   }
   TEST_ASSERT_TRUE(finished);
+  TEST_ASSERT_GREATER_THAN_UINT32(0, submitElevationMs);
+  TEST_ASSERT_EQUAL_UINT32(submitElevationMs + cfg.uacDelayMs + cfg.cmdReadyDelayMs, typingStartMs);
   TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_GUI, 0, 'r'));
   TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_CTRL, SAK_KEY_LEFT_SHIFT, SAK_KEY_RETURN));
   TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
@@ -1719,16 +1770,25 @@ void test_command_builder_win_bat_rejects_metacharacters(void) {
   TEST_ASSERT_NOT_EQUAL(std::string::npos,
                         built.payloadToType.find(R"(set "OUT_DIR=C:\Temp\diag_01" & )"));
   TEST_ASSERT_NOT_EQUAL(std::string::npos,
-                        built.payloadToType.find(R"(for /f "usebackq delims=" %D in (`powershell -NoLogo -NoProfile -EncodedCommand )"));
+                        built.payloadToType.find(R"(for /f "usebackq delims=" %D in (`powershell -NoLogo -NoProfile -EncodedCommand ")"));
   TEST_ASSERT_NOT_EQUAL(std::string::npos,
                         built.payloadToType.find(R"(call "%Dscripts\collect-logs.bat")"));
 
-  const std::string markerToken = "-EncodedCommand ";
-  const size_t b64Start = built.payloadToType.find(markerToken) + markerToken.size();
-  const size_t b64End = built.payloadToType.find('`', b64Start);
+  const std::string markerToken = "-EncodedCommand \"";
+  const size_t tokenPos = built.payloadToType.find(markerToken);
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, tokenPos);
+  const size_t b64Start = tokenPos + markerToken.size();
+  const size_t b64End = built.payloadToType.find('"', b64Start);
   TEST_ASSERT_NOT_EQUAL(std::string::npos, b64End);
-  const std::string decodedLocator =
-      decodeUtf16LeBase64Ascii(built.payloadToType.substr(b64Start, b64End - b64Start));
+  TEST_ASSERT_LESS_THAN_UINT32(static_cast<uint32_t>(built.payloadToType.size()),
+                               static_cast<uint32_t>(b64End + 1U));
+  TEST_ASSERT_EQUAL_CHAR('`', built.payloadToType[b64End + 1U]);
+  const std::string locatorB64 = built.payloadToType.substr(b64Start, b64End - b64Start);
+  TEST_ASSERT_NOT_EQUAL_MESSAGE(
+      std::string::npos,
+      locatorB64.find('='),
+      "TDONGLE locator Base64 should include '=' padding protected by double quotes");
+  const std::string decodedLocator = decodeUtf16LeBase64Ascii(locatorB64);
   TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedLocator.find(".scriptknife-media.json"));
   TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedLocator.find("$m.Count -ne 1"));
   TEST_ASSERT_EQUAL(std::string::npos, toLowerAsciiForTest(decodedLocator).find("bypass"));
@@ -1772,7 +1832,7 @@ void test_command_builder_linux_hid_b64_mktemp_and_limit(void) {
                         built.payloadToType.find("TARGET_HOST='O'\\''Brien-box' \"$f\""));
   TEST_ASSERT_EQUAL(std::string::npos, built.payloadToType.find("sudo "));
 
-  // Admin Linux script includes sudo prefix
+  // Admin Linux script with params uses `sudo env <ENV_EXPORTS>"$f"` so sudo preserves env vars.
   entry.admin = true;
   TEST_ASSERT_TRUE_MESSAGE(
       buildExecutionCommand(entry,
@@ -1786,7 +1846,24 @@ void test_command_builder_linux_hid_b64_mktemp_and_limit(void) {
                             err),
       err.c_str());
   TEST_ASSERT_NOT_EQUAL(std::string::npos,
-                        built.payloadToType.find("TARGET_HOST='srv01' sudo \"$f\""));
+                        built.payloadToType.find("sudo env TARGET_HOST='srv01' \"$f\""));
+
+  // Admin Linux script with no params emits `sudo "$f"` directly without `env`.
+  ScriptEntry adminNoParams = makeDefaultScriptEntry("linux-net-diag.sh", 128);
+  adminNoParams.admin = true;
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(adminNoParams,
+                            cfg,
+                            {},
+                            scriptBody,
+                            true,
+                            false,
+                            TransportOrigin::BleSingleSession,
+                            built,
+                            err),
+      err.c_str());
+  TEST_ASSERT_NOT_EQUAL(std::string::npos, built.payloadToType.find("&& sudo \"$f\""));
+  TEST_ASSERT_EQUAL(std::string::npos, built.payloadToType.find("sudo env "));
 
   // Exact 4096-byte script succeeds; 4097-byte script rejected.
   const std::string script4096(MAX_HID_B64_SCRIPT_BYTES, 'a');
@@ -2127,6 +2204,31 @@ void test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group(void)
   winRaw.admin = true;
   winRaw.autoApproveUac = true;
   TEST_ASSERT_FALSE(dispatcher.submitCatalogScript(winRaw, "hello", catReq, 2000, false, runId, err));
+
+  // 5b. applySidecarJson clears autoApproveUac unless Windows + admin + drive + run_dialog.
+  {
+    ScriptEntry sidecarEntry = makeDefaultScriptEntry("admin-task.ps1", 256);
+    std::string sidecarErr;
+    TEST_ASSERT_TRUE(applySidecarJson(
+        sidecarEntry,
+        R"({"os":"windows","admin":true,"mode":"drive","openShell":"active_window","autoApproveUac":true})",
+        sidecarErr));
+    TEST_ASSERT_FALSE(sidecarEntry.autoApproveUac);
+
+    ScriptEntry sidecarRaw = makeDefaultScriptEntry("admin-task.ps1", 256);
+    TEST_ASSERT_TRUE(applySidecarJson(
+        sidecarRaw,
+        R"({"os":"windows","admin":true,"mode":"hid_raw","openShell":"run_dialog","autoApproveUac":true})",
+        sidecarErr));
+    TEST_ASSERT_FALSE(sidecarRaw.autoApproveUac);
+
+    ScriptEntry sidecarOk = makeDefaultScriptEntry("admin-task.ps1", 256);
+    TEST_ASSERT_TRUE(applySidecarJson(
+        sidecarOk,
+        R"({"os":"windows","admin":true,"mode":"drive","openShell":"run_dialog","autoApproveUac":true})",
+        sidecarErr));
+    TEST_ASSERT_TRUE(sidecarOk.autoApproveUac);
+  }
 
   // 6. Standalone send_uac_yes is always rejected.
   ActionRequest uacReq{};
