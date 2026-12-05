@@ -1,8 +1,11 @@
 import {
   BLE_BASELINE_CHUNK_BYTES,
+  MAX_EDITABLE_FILE_BYTES,
   MAX_TEST_LABEL_BYTES,
-  MAX_WIRE_MESSAGE_BYTES_M1,
+  MAX_WIRE_MESSAGE_BYTES_M2,
   ScriptKnifeBleClient,
+  isDeletablePath,
+  isSafeEditablePath,
   validateTestLabel,
 } from './ble-protocol.js';
 
@@ -43,6 +46,35 @@ const els = {
   runDetail: document.getElementById('run-detail'),
   runOutcomeNote: document.getElementById('run-outcome-note'),
 
+  editorModeChip: document.getElementById('editor-mode-chip'),
+  toggleEditModeBtn: document.getElementById('toggle-edit-mode-btn'),
+  bleEditBanner: document.getElementById('ble-edit-banner'),
+  editorPathInput: document.getElementById('editor-path-input'),
+  loadFileBtn: document.getElementById('load-file-btn'),
+  loadSidecarBtn: document.getElementById('load-sidecar-btn'),
+  newScriptBtn: document.getElementById('new-script-btn'),
+  uploadFileLabel: document.getElementById('upload-file-label'),
+  editorFileUpload: document.getElementById('editor-file-upload'),
+  editorContent: document.getElementById('editor-content'),
+  editorByteCounter: document.getElementById('editor-byte-counter'),
+  editorStatus: document.getElementById('editor-status'),
+  editorError: document.getElementById('editor-error'),
+  saveFileBtn: document.getElementById('save-file-btn'),
+  deleteFileBtn: document.getElementById('delete-file-btn'),
+
+  configModeHint: document.getElementById('config-mode-hint'),
+  configForm: document.getElementById('config-editor-form'),
+  cfgDeviceName: document.getElementById('cfg-device-name'),
+  cfgVolumeLabel: document.getElementById('cfg-volume-label'),
+  cfgKeyDelay: document.getElementById('cfg-key-delay'),
+  cfgShellDelay: document.getElementById('cfg-shell-delay'),
+  cfgUacDelay: document.getElementById('cfg-uac-delay'),
+  cfgCmdReadyDelay: document.getElementById('cfg-cmd-ready-delay'),
+  cfgLineDelay: document.getElementById('cfg-line-delay'),
+  cfgConfirmTap: document.getElementById('cfg-confirm-tap'),
+  configStatus: document.getElementById('config-status'),
+  saveConfigBtn: document.getElementById('save-config-btn'),
+
   testForm: document.getElementById('test-label-form'),
   labelInput: document.getElementById('test-label-input'),
   labelCounter: document.getElementById('label-counter'),
@@ -55,10 +87,15 @@ const els = {
 
   infoBleName: document.getElementById('info-ble-name'),
   infoChunkSize: document.getElementById('info-chunk-size'),
+  infoNegotiatedMtu: document.getElementById('info-negotiated-mtu'),
+  infoMaxChunk: document.getElementById('info-max-chunk'),
   infoWireLimit: document.getElementById('info-wire-limit'),
+  infoFileLimit: document.getElementById('info-file-limit'),
   infoVolumeLabel: document.getElementById('info-volume-label'),
   infoKeyDelay: document.getElementById('info-key-delay'),
   infoConfirmTap: document.getElementById('info-confirm-tap'),
+  largerFramesToggle: document.getElementById('larger-frames-toggle'),
+  frameSizeHint: document.getElementById('frame-size-hint'),
 
   eventLog: document.getElementById('event-log'),
   clearLogBtn: document.getElementById('clear-log-btn'),
@@ -68,22 +105,35 @@ const state = {
   connected: false,
   connecting: false,
   submitting: false,
+  modeChanging: false,
+  editBusy: false,
+  mtuChanging: false,
+  largerFramesEnabled: false,
   deviceName: '',
   status: null,
   config: null,
   scripts: [],
   activeRun: null,
+  selectedPath: '/scripts/sample-readme.txt',
+  editorStatusText: 'Connect to browse or edit files.',
+  editorErrorText: '',
+  configStatusText: '',
   logs: [],
 };
 
 const utf8Encoder = new TextEncoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: false });
 
 const bleClient = new ScriptKnifeBleClient({
   onConnect: (info) => {
     addLog(`Connected to ${info.name}`);
   },
   onEvent: (evt) => {
-    handleActionProgress(evt);
+    if (evt.event === 'action_progress') {
+      handleActionProgress(evt);
+    } else if (evt.event === 'mode_changed') {
+      handleModeChanged(evt);
+    }
   },
   onFrameError: (errEvt) => {
     const source = errEvt.local ? 'PWA decoder' : 'Dongle';
@@ -101,14 +151,36 @@ function formatTime() {
 
 function addLog(message, level = 'info') {
   state.logs.unshift({ time: formatTime(), message, level });
-  if (state.logs.length > 40) {
-    state.logs.length = 40;
+  if (state.logs.length > 50) {
+    state.logs.length = 50;
   }
   renderLogs();
 }
 
 function isRunActive(run) {
   return Boolean(run && ACTIVE_STAGES.has(run.stage));
+}
+
+function isBleEditMode() {
+  return Boolean(state.connected && state.status?.mode === 'BLE_EDIT');
+}
+
+function isSdHealthy() {
+  return Boolean(state.connected && state.status?.sdHealthy);
+}
+
+function isAnyEditOperationBusy() {
+  return state.modeChanging || state.editBusy || state.mtuChanging;
+}
+
+function deriveSidecarPath(path) {
+  if (typeof path !== 'string' || !path.startsWith('/scripts/')) {
+    return '/scripts/sample-readme.json';
+  }
+  const name = path.slice('/scripts/'.length);
+  const dot = name.lastIndexOf('.');
+  const stem = dot > 0 ? name.slice(0, dot) : name;
+  return `/scripts/${stem || 'new-script'}.json`;
 }
 
 function renderLogs() {
@@ -158,6 +230,7 @@ function renderCompatBanner() {
 function renderConnectionAndStatus() {
   const webBtOk = ScriptKnifeBleClient.isWebBluetoothSupported();
   const active = isRunActive(state.activeRun);
+  const inBleEdit = isBleEditMode();
 
   if (state.connecting) {
     els.bleStatusBadge.textContent = 'Connecting...';
@@ -184,22 +257,28 @@ function renderConnectionAndStatus() {
 
   els.connectBtn.disabled = !webBtOk || state.connecting || state.connected;
   els.disconnectBtn.disabled = !state.connected;
-  els.refreshBtn.disabled = !state.connected || state.submitting;
+  els.refreshBtn.disabled = !state.connected || state.submitting || isAnyEditOperationBusy();
   els.stopBtn.disabled = !state.connected || !active;
-  els.submitLabelBtn.disabled = !state.connected || state.submitting || active;
+  els.submitLabelBtn.disabled =
+    !state.connected || state.submitting || active || inBleEdit || state.modeChanging;
 
   // SD Health Banner
   if (!state.connected || !state.status) {
     els.sdBanner.hidden = true;
   } else if (state.status.sdHealthy) {
     els.sdBanner.hidden = false;
-    els.sdBanner.className = 'banner banner-ok';
-    els.sdBanner.textContent = `microSD ready (${state.status.sdStatus || 'OK'}) — Read-only USB drive active; ${state.status.scriptCount ?? state.scripts.length} script(s) indexed.`;
+    if (inBleEdit) {
+      els.sdBanner.className = 'banner banner-warn';
+      els.sdBanner.textContent = `microSD in BLE_EDIT (${state.status.sdStatus || 'OK'}) — USB drive detached on PC; ${state.status.scriptCount ?? state.scripts.length} script(s) indexed.`;
+    } else {
+      els.sdBanner.className = 'banner banner-ok';
+      els.sdBanner.textContent = `microSD ready (${state.status.sdStatus || 'OK'}) — Read-only USB drive active; ${state.status.scriptCount ?? state.scripts.length} script(s) indexed.`;
+    }
   } else {
     const fault = state.status.sdStatus || 'NO SD CARD';
     els.sdBanner.hidden = false;
     els.sdBanner.className = 'banner banner-danger';
-    els.sdBanner.textContent = `microSD unavailable (${fault}) — Read-only catalog disabled, but type_test_label remains fully operational.`;
+    els.sdBanner.textContent = `microSD unavailable (${fault}) — Catalog & BLE_EDIT disabled, but type_test_label remains fully operational.`;
   }
 }
 
@@ -208,9 +287,13 @@ function renderRunState() {
   if (!run) {
     els.runStageBadge.textContent = STAGE_LABELS.idle;
     els.runStageBadge.className = 'badge badge-muted';
-    els.runMeta.textContent = state.connected
-      ? 'No active run. Submit a test label below.'
-      : 'Connect to a paired ScriptKnife dongle to start.';
+    if (!state.connected) {
+      els.runMeta.textContent = 'Connect to a paired ScriptKnife dongle to start.';
+    } else if (isBleEditMode()) {
+      els.runMeta.textContent = 'HID actions paused while BLE_EDIT mode is active. Return to RUN to run actions.';
+    } else {
+      els.runMeta.textContent = 'No active run. Submit a test label below.';
+    }
     els.runProgressBar.style.width = '0%';
     els.runProgressText.textContent = '0%';
     els.runDetail.textContent = 'Waiting for action.';
@@ -255,13 +338,120 @@ function renderRunState() {
   }
 }
 
+function updateEditorControls() {
+  const connected = state.connected;
+  const sdOk = isSdHealthy();
+  const inBleEdit = isBleEditMode();
+  const activeRun = isRunActive(state.activeRun);
+  const busy = isAnyEditOperationBusy();
+
+  const path = els.editorPathInput.value.trim();
+  const content = els.editorContent.value;
+  const byteLen = utf8Encoder.encode(content).length;
+  const maxFileBytes = state.status?.maxFileBytes ?? MAX_EDITABLE_FILE_BYTES;
+  const pathValid = isSafeEditablePath(path);
+  const pathDeletable = isDeletablePath(path);
+  const overLimit = byteLen > maxFileBytes;
+
+  if (!connected) {
+    els.editorModeChip.textContent = 'Disconnected';
+    els.editorModeChip.className = 'badge badge-muted';
+  } else if (inBleEdit) {
+    els.editorModeChip.textContent = 'BLE_EDIT Active';
+    els.editorModeChip.className = 'badge badge-warn';
+  } else if (!sdOk) {
+    els.editorModeChip.textContent = 'SD Unavailable';
+    els.editorModeChip.className = 'badge badge-danger';
+  } else {
+    els.editorModeChip.textContent = 'Read-Only Preview';
+    els.editorModeChip.className = 'badge badge-ok';
+  }
+
+  els.toggleEditModeBtn.textContent = inBleEdit
+    ? (state.modeChanging ? 'Returning to RUN...' : 'Exit BLE_EDIT (Return to RUN)')
+    : (state.modeChanging ? 'Entering BLE_EDIT...' : 'Enter BLE_EDIT');
+  els.toggleEditModeBtn.disabled = !connected || !sdOk || activeRun || busy;
+
+  els.bleEditBanner.hidden = !inBleEdit;
+
+  els.editorPathInput.disabled = !connected || !sdOk || busy;
+  els.loadFileBtn.disabled = !connected || !sdOk || busy || !pathValid;
+  els.loadSidecarBtn.disabled = !connected || !sdOk || busy;
+  els.newScriptBtn.disabled = !connected || !sdOk || busy;
+
+  const canUpload = inBleEdit && sdOk && !busy;
+  els.editorFileUpload.disabled = !canUpload;
+  els.uploadFileLabel.classList.toggle('is-disabled', !canUpload);
+
+  els.editorContent.readOnly = !inBleEdit || busy;
+
+  els.editorByteCounter.textContent = `${byteLen} / ${maxFileBytes} bytes`;
+  els.editorByteCounter.className = 'byte-counter';
+  if (overLimit) {
+    els.editorByteCounter.classList.add('is-over');
+  } else if (byteLen >= Math.floor(maxFileBytes * 0.85)) {
+    els.editorByteCounter.classList.add('is-warn');
+  }
+
+  els.saveFileBtn.disabled = !inBleEdit || !sdOk || busy || !pathValid || overLimit;
+  els.deleteFileBtn.disabled = !inBleEdit || !sdOk || busy || !pathDeletable;
+
+  els.editorStatus.textContent = state.editorStatusText;
+
+  let errorMsg = state.editorErrorText;
+  if (!errorMsg && connected && sdOk && path.length > 0 && !pathValid) {
+    errorMsg = 'Path must be /config.json or /scripts/<name>.(ps1|bat|cmd|sh|txt|json).';
+  } else if (!errorMsg && overLimit) {
+    errorMsg = `File content (${byteLen} bytes) exceeds ${maxFileBytes}-byte limit.`;
+  }
+  els.editorError.hidden = !errorMsg;
+  els.editorError.textContent = errorMsg;
+
+  // Config editor fields
+  const cfgEditable = inBleEdit && sdOk && !busy;
+  els.configModeHint.textContent = inBleEdit ? 'Editable in BLE_EDIT' : 'Read-only in RUN';
+  els.cfgDeviceName.disabled = !cfgEditable;
+  els.cfgVolumeLabel.disabled = !cfgEditable;
+  els.cfgKeyDelay.disabled = !cfgEditable;
+  els.cfgShellDelay.disabled = !cfgEditable;
+  els.cfgUacDelay.disabled = !cfgEditable;
+  els.cfgCmdReadyDelay.disabled = !cfgEditable;
+  els.cfgLineDelay.disabled = !cfgEditable;
+  els.cfgConfirmTap.disabled = !cfgEditable;
+  els.saveConfigBtn.disabled = !cfgEditable;
+  els.configStatus.textContent = state.configStatusText;
+}
+
+function populateConfigForm(cfg) {
+  if (!cfg) {
+    els.cfgDeviceName.value = '';
+    els.cfgVolumeLabel.value = '';
+    els.cfgKeyDelay.value = '';
+    els.cfgShellDelay.value = '';
+    els.cfgUacDelay.value = '';
+    els.cfgCmdReadyDelay.value = '';
+    els.cfgLineDelay.value = '';
+    els.cfgConfirmTap.checked = true;
+    return;
+  }
+  els.cfgDeviceName.value = cfg.deviceName ?? '';
+  els.cfgVolumeLabel.value = cfg.volumeLabel ?? '';
+  els.cfgKeyDelay.value = cfg.keyDelayMs ?? 8;
+  els.cfgShellDelay.value = cfg.shellDelayMs ?? 600;
+  els.cfgUacDelay.value = cfg.uacDelayMs ?? 1500;
+  els.cfgCmdReadyDelay.value = cfg.cmdReadyDelayMs ?? 800;
+  els.cfgLineDelay.value = cfg.lineDelayMs ?? 30;
+  els.cfgConfirmTap.checked = Boolean(cfg.requireConfirmTap);
+}
+
 function renderCatalog() {
   els.catalogList.textContent = '';
   els.catalogCount.textContent = String(state.scripts.length);
 
   if (!state.connected) {
     els.catalogEmpty.hidden = false;
-    els.catalogEmpty.textContent = 'Connect to view read-only scripts on the microSD card.';
+    els.catalogEmpty.textContent =
+      'Connect to browse scripts on the microSD card. Click any script to open in the editor.';
     return;
   }
 
@@ -274,9 +464,15 @@ function renderCatalog() {
   }
 
   els.catalogEmpty.hidden = true;
+  const activePath = els.editorPathInput.value.trim();
+
   for (const item of state.scripts) {
+    const scriptPath = `/scripts/${item.filename}`;
     const li = document.createElement('li');
     li.className = 'catalog-item';
+    if (activePath === scriptPath) {
+      li.classList.add('is-selected');
+    }
 
     const header = document.createElement('div');
     header.className = 'catalog-item-header';
@@ -300,26 +496,91 @@ function renderCatalog() {
 
     const fileLine = document.createElement('div');
     fileLine.className = 'catalog-file';
-    fileLine.textContent = `${item.filename} • ${item.sizeBytes ?? 0} B • Read-only in M1`;
+    fileLine.textContent = `${scriptPath} • ${item.sizeBytes ?? 0} B • ${
+      isBleEditMode() ? 'Click to edit' : 'Click to preview'
+    }`;
 
     const desc = document.createElement('p');
     desc.className = 'catalog-desc';
     desc.textContent = item.description || 'No description.';
 
-    li.append(header, fileLine, desc);
+    const actions = document.createElement('div');
+    actions.className = 'catalog-item-actions';
+
+    const openBtn = document.createElement('button');
+    openBtn.type = 'button';
+    openBtn.className = 'btn btn-small btn-secondary';
+    openBtn.textContent = isBleEditMode() ? 'Edit Script' : 'Preview Script';
+    openBtn.disabled = isAnyEditOperationBusy();
+    openBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      loadFileIntoEditor(scriptPath);
+    });
+
+    const sidecarPath = deriveSidecarPath(scriptPath);
+    const sidecarBtn = document.createElement('button');
+    sidecarBtn.type = 'button';
+    sidecarBtn.className = 'btn btn-small btn-secondary';
+    sidecarBtn.textContent = 'Sidecar .json';
+    sidecarBtn.disabled = isAnyEditOperationBusy();
+    sidecarBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      loadSidecarIntoEditor(sidecarPath, item.name || item.filename);
+    });
+
+    actions.append(openBtn, sidecarBtn);
+    li.append(header, fileLine, desc, actions);
+    li.addEventListener('click', () => {
+      if (!isAnyEditOperationBusy()) {
+        loadFileIntoEditor(scriptPath);
+      }
+    });
     els.catalogList.appendChild(li);
   }
 }
 
 function renderDeviceInfo() {
+  const activeChunk = bleClient.isConnected()
+    ? (state.status?.chunkMaxBytes ?? bleClient.getChunkMaxBytes())
+    : BLE_BASELINE_CHUNK_BYTES;
+  const maxSupported = state.status?.maxSupportedChunkBytes ?? BLE_BASELINE_CHUNK_BYTES;
+  const negotiatedMtu = state.status?.negotiatedMtu;
+
   els.infoBleName.textContent = state.status?.bleName || state.deviceName || '--';
-  els.infoChunkSize.textContent = `${state.status?.chunkMaxBytes ?? BLE_BASELINE_CHUNK_BYTES} B`;
-  els.infoWireLimit.textContent = `${state.status?.maxWireBytes ?? MAX_WIRE_MESSAGE_BYTES_M1} B`;
+  els.infoChunkSize.textContent = `${activeChunk} B`;
+  els.infoNegotiatedMtu.textContent = negotiatedMtu !== undefined ? `${negotiatedMtu}` : '--';
+  els.infoMaxChunk.textContent = `${maxSupported} B`;
+  els.infoWireLimit.textContent = `${state.status?.maxWireBytes ?? MAX_WIRE_MESSAGE_BYTES_M2} B`;
+  els.infoFileLimit.textContent = `${state.status?.maxFileBytes ?? MAX_EDITABLE_FILE_BYTES} B`;
   els.infoVolumeLabel.textContent = state.config?.volumeLabel || '--';
-  els.infoKeyDelay.textContent = state.config?.keyDelayMs !== undefined ? `${state.config.keyDelayMs} ms` : '--';
-  els.infoConfirmTap.textContent = state.config?.requireConfirmTap !== undefined
-    ? (state.config.requireConfirmTap ? 'Required' : 'Bypassed')
-    : '--';
+  els.infoKeyDelay.textContent =
+    state.config?.keyDelayMs !== undefined ? `${state.config.keyDelayMs} ms` : '--';
+  els.infoConfirmTap.textContent =
+    state.config?.requireConfirmTap !== undefined
+      ? (state.config.requireConfirmTap ? 'Required' : 'Bypassed')
+      : '--';
+
+  const canNegotiateLarger =
+    state.connected &&
+    Number.isInteger(maxSupported) &&
+    maxSupported > BLE_BASELINE_CHUNK_BYTES;
+
+  els.largerFramesToggle.checked = state.connected && state.largerFramesEnabled;
+  els.largerFramesToggle.disabled = !canNegotiateLarger || isAnyEditOperationBusy();
+
+  if (!state.connected) {
+    els.frameSizeHint.textContent =
+      '20 B baseline active by default on every new BLE connection. Enable after connect when maxSupportedChunkBytes > 20.';
+  } else if (!canNegotiateLarger) {
+    els.frameSizeHint.textContent =
+      '20 B baseline active (device/link reports maxSupportedChunkBytes <= 20 B; larger frames unavailable).';
+  } else if (state.largerFramesEnabled && activeChunk > BLE_BASELINE_CHUNK_BYTES) {
+    els.frameSizeHint.textContent =
+      `Negotiated larger frames active (${activeChunk} B per write; resets to 20 B automatically on disconnect).`;
+  } else {
+    els.frameSizeHint.textContent =
+      `20 B baseline active. Check to opt in up to ${maxSupported} B per frame (MTU ${negotiatedMtu ?? '--'}).`;
+  }
 }
 
 function updateLabelValidationUi() {
@@ -350,6 +611,7 @@ function renderAll() {
   renderRunState();
   renderCatalog();
   renderDeviceInfo();
+  updateEditorControls();
   updateLabelValidationUi();
 }
 
@@ -375,20 +637,67 @@ function handleActionProgress(evt) {
   );
   renderConnectionAndStatus();
   renderRunState();
+  updateEditorControls();
+}
+
+function handleModeChanged(evt) {
+  const newMode = evt.mode || 'RUN';
+  if (!state.status) {
+    state.status = { mode: newMode };
+  } else {
+    state.status = {
+      ...state.status,
+      mode: newMode,
+      sdHealthy: typeof evt.sdHealthy === 'boolean' ? evt.sdHealthy : state.status.sdHealthy,
+      sdStatus: typeof evt.sdStatus === 'string' ? evt.sdStatus : state.status.sdStatus,
+      editable: newMode === 'BLE_EDIT',
+    };
+  }
+  addLog(
+    `Mode changed to ${newMode} (SD: ${state.status.sdStatus || (state.status.sdHealthy ? 'OK' : 'UNAVAILABLE')}).`,
+    newMode === 'SD_FAULT' ? 'error' : newMode === 'BLE_EDIT' ? 'warn' : 'ok',
+  );
+  renderAll();
+
+  if (newMode === 'RUN' && bleClient.isConnected() && !state.modeChanging) {
+    refreshDeviceState().catch((err) => {
+      addLog(`Post-RUN refresh failed: ${err.message}`, 'warn');
+    });
+  }
 }
 
 function handleDisconnect(info) {
   const hadActive = isRunActive(state.activeRun);
+  const wasEditing = isBleEditMode() || state.editBusy || state.modeChanging;
+
   state.connected = false;
   state.connecting = false;
   state.submitting = false;
+  state.modeChanging = false;
+  state.editBusy = false;
+  state.mtuChanging = false;
+  state.largerFramesEnabled = false;
   state.status = null;
   state.config = null;
   state.scripts = [];
   state.activeRun = null;
+  state.editorStatusText = 'Disconnected — chunk size reset to 20 B baseline.';
+  state.editorErrorText = '';
+  state.configStatusText = '';
 
-  const extra = hadActive ? ' Active run cleared (will NOT replay on reconnect).' : '';
-  addLog(`${info?.message || 'Disconnected'}.${extra}`, 'warn');
+  els.largerFramesToggle.checked = false;
+  populateConfigForm(null);
+
+  const notes = [];
+  if (hadActive) {
+    notes.push('Active run cleared');
+  }
+  if (wasEditing) {
+    notes.push('BLE_EDIT state cleared (dongle auto-returns to RUN)');
+  }
+  notes.push('chunk size reset to 20 B; nothing will be replayed on reconnect');
+
+  addLog(`${info?.message || 'Disconnected'}. ${notes.join('; ')}.`, 'warn');
   renderAll();
 }
 
@@ -416,6 +725,7 @@ async function refreshDeviceState() {
 
   state.scripts = Array.isArray(scriptsRes?.scripts) ? scriptsRes.scripts : [];
   state.config = configRes;
+  populateConfigForm(configRes);
   renderAll();
 }
 
@@ -424,6 +734,8 @@ async function handleConnectClick() {
     return;
   }
   state.connecting = true;
+  state.largerFramesEnabled = false;
+  els.largerFramesToggle.checked = false;
   renderConnectionAndStatus();
 
   try {
@@ -431,6 +743,7 @@ async function handleConnectClick() {
     state.connected = true;
     state.connecting = false;
     state.deviceName = info.name;
+    state.editorStatusText = 'Connected at 20 B baseline. Select a script to preview or enter BLE_EDIT.';
     await refreshDeviceState();
   } catch (err) {
     state.connected = false;
@@ -476,7 +789,7 @@ async function handleStopClick() {
 
 async function handleSubmitLabel(event) {
   event.preventDefault();
-  if (!bleClient.isConnected() || state.submitting) {
+  if (!bleClient.isConnected() || state.submitting || isBleEditMode()) {
     return;
   }
 
@@ -508,6 +821,326 @@ async function handleSubmitLabel(event) {
     state.submitting = false;
     renderConnectionAndStatus();
     renderRunState();
+    updateEditorControls();
+  }
+}
+
+async function handleToggleEditMode() {
+  if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+  const targetMode = isBleEditMode() ? 'RUN' : 'BLE_EDIT';
+  state.modeChanging = true;
+  state.editorErrorText = '';
+  renderAll();
+
+  try {
+    const res = await bleClient.setMode(targetMode);
+    state.status = {
+      ...(state.status || {}),
+      mode: res.mode || targetMode,
+      sdHealthy: typeof res.sdHealthy === 'boolean' ? res.sdHealthy : state.status?.sdHealthy,
+      sdStatus: typeof res.sdStatus === 'string' ? res.sdStatus : state.status?.sdStatus,
+      editable: (res.mode || targetMode) === 'BLE_EDIT',
+    };
+    addLog(
+      targetMode === 'BLE_EDIT'
+        ? 'Entered BLE_EDIT mode (USB Mass Storage detached on host PC).'
+        : 'Returned to RUN mode (read-only USB Mass Storage remounted).',
+      targetMode === 'BLE_EDIT' ? 'warn' : 'ok',
+    );
+    await refreshDeviceState();
+  } catch (err) {
+    state.editorErrorText = `Mode change failed: ${err.message}`;
+    addLog(`set_mode(${targetMode}) failed: ${err.message}`, 'error');
+  } finally {
+    state.modeChanging = false;
+    renderAll();
+  }
+}
+
+async function loadFileIntoEditor(path) {
+  if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+  const trimmed = path.trim();
+  if (!isSafeEditablePath(trimmed)) {
+    state.editorErrorText = 'Invalid editable path.';
+    updateEditorControls();
+    return;
+  }
+
+  state.editBusy = true;
+  state.editorErrorText = '';
+  state.selectedPath = trimmed;
+  els.editorPathInput.value = trimmed;
+  state.editorStatusText = `Reading ${trimmed}...`;
+  renderAll();
+
+  try {
+    const res = await bleClient.readFile(trimmed);
+    els.editorContent.value = utf8Decoder.decode(res.bytes);
+    state.editorStatusText = `Loaded ${res.path} (${res.sizeBytes} B) — ${
+      isBleEditMode() ? 'editable' : 'read-only preview'
+    }.`;
+    addLog(`Read ${res.path} (${res.sizeBytes} B).`);
+  } catch (err) {
+    state.editorErrorText = `Read failed: ${err.message}`;
+    state.editorStatusText = `Could not load ${trimmed}.`;
+    addLog(`read_file(${trimmed}) failed: ${err.message}`, 'error');
+  } finally {
+    state.editBusy = false;
+    renderAll();
+  }
+}
+
+async function loadSidecarIntoEditor(sidecarPath, fallbackName = 'New Script') {
+  if (!bleClient.isConnected() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+  state.editBusy = true;
+  state.editorErrorText = '';
+  state.selectedPath = sidecarPath;
+  els.editorPathInput.value = sidecarPath;
+  state.editorStatusText = `Loading sidecar ${sidecarPath}...`;
+  renderAll();
+
+  try {
+    const res = await bleClient.readFile(sidecarPath);
+    els.editorContent.value = utf8Decoder.decode(res.bytes);
+    state.editorStatusText = `Loaded sidecar ${res.path} (${res.sizeBytes} B).`;
+    addLog(`Read sidecar ${res.path} (${res.sizeBytes} B).`);
+  } catch (err) {
+    if (err.code === 'NOT_FOUND') {
+      const template = {
+        name: fallbackName,
+        description: '',
+        os: 'any',
+        mode: 'hid_raw',
+        openShell: 'active_window',
+        admin: false,
+        autoApproveUac: false,
+        keepOpen: false,
+        confirmButton: true,
+        params: [],
+      };
+      els.editorContent.value = `${JSON.stringify(template, null, 2)}\n`;
+      state.editorStatusText = isBleEditMode()
+        ? `No existing ${sidecarPath}; starter template loaded (click Save File to create).`
+        : `No sidecar found at ${sidecarPath}. Enter BLE_EDIT to create one.`;
+      addLog(`Sidecar ${sidecarPath} not found; loaded starter template.`, 'info');
+    } else {
+      state.editorErrorText = `Sidecar load failed: ${err.message}`;
+      addLog(`read_file(${sidecarPath}) failed: ${err.message}`, 'error');
+    }
+  } finally {
+    state.editBusy = false;
+    renderAll();
+  }
+}
+
+function handleNewScriptClick() {
+  const defaultPath = '/scripts/new-script.txt';
+  state.selectedPath = defaultPath;
+  els.editorPathInput.value = defaultPath;
+  els.editorContent.value = '';
+  state.editorErrorText = '';
+  state.editorStatusText = isBleEditMode()
+    ? 'Ready to create a new script in /scripts/.'
+    : 'Enter BLE_EDIT to save a new script.';
+  renderAll();
+  els.editorPathInput.focus();
+}
+
+async function handleLocalFileUpload(event) {
+  const input = event.target;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) {
+    return;
+  }
+
+  const maxFileBytes = state.status?.maxFileBytes ?? MAX_EDITABLE_FILE_BYTES;
+  if (file.size > maxFileBytes) {
+    state.editorErrorText = `Local file '${file.name}' is ${file.size} bytes, exceeding the ${maxFileBytes}-byte limit.`;
+    addLog(state.editorErrorText, 'error');
+    updateEditorControls();
+    return;
+  }
+
+  try {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length > maxFileBytes) {
+      state.editorErrorText = `Local file '${file.name}' exceeds ${maxFileBytes}-byte limit.`;
+      updateEditorControls();
+      return;
+    }
+
+    const candidatePath = `/scripts/${file.name}`;
+    if (isSafeEditablePath(candidatePath)) {
+      els.editorPathInput.value = candidatePath;
+      state.selectedPath = candidatePath;
+    }
+    els.editorContent.value = utf8Decoder.decode(bytes);
+    state.editorErrorText = '';
+    state.editorStatusText = `Loaded local file '${file.name}' (${bytes.length} B). Click Save File to write to microSD.`;
+    addLog(`Loaded local file '${file.name}' (${bytes.length} B) into editor.`);
+  } catch (err) {
+    state.editorErrorText = `Failed reading local file: ${err.message}`;
+    addLog(state.editorErrorText, 'error');
+  }
+  renderAll();
+}
+
+async function handleSaveFile() {
+  if (!isBleEditMode() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+  const path = els.editorPathInput.value.trim();
+  const content = els.editorContent.value;
+  if (!isSafeEditablePath(path)) {
+    state.editorErrorText = 'Invalid editable path.';
+    updateEditorControls();
+    return;
+  }
+  const byteLen = utf8Encoder.encode(content).length;
+  if (byteLen > MAX_EDITABLE_FILE_BYTES) {
+    state.editorErrorText = `File exceeds ${MAX_EDITABLE_FILE_BYTES}-byte maximum.`;
+    updateEditorControls();
+    return;
+  }
+
+  state.editBusy = true;
+  state.editorErrorText = '';
+  state.editorStatusText = `Writing ${path} (${byteLen} B at ${bleClient.getChunkMaxBytes()} B/chunk)...`;
+  renderAll();
+
+  try {
+    const res = await bleClient.writeFile(path, content);
+    state.editorStatusText = `Saved ${res.path} (${res.sizeBytes} B) atomically.`;
+    addLog(`Saved ${res.path} (${res.sizeBytes} B).`, 'ok');
+    await refreshDeviceState();
+  } catch (err) {
+    state.editorErrorText = `Save failed: ${err.message}`;
+    state.editorStatusText = `Failed to save ${path}.`;
+    addLog(`write_file(${path}) failed: ${err.message}`, 'error');
+  } finally {
+    state.editBusy = false;
+    renderAll();
+  }
+}
+
+async function handleDeleteFile() {
+  if (!isBleEditMode() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+  const path = els.editorPathInput.value.trim();
+  if (!isDeletablePath(path)) {
+    state.editorErrorText = 'Only /scripts/<name> files can be deleted (protected files are blocked).';
+    updateEditorControls();
+    return;
+  }
+
+  const confirmed = window.confirm(`Delete ${path} from the microSD card?`);
+  if (!confirmed) {
+    return;
+  }
+
+  state.editBusy = true;
+  state.editorErrorText = '';
+  state.editorStatusText = `Deleting ${path}...`;
+  renderAll();
+
+  try {
+    await bleClient.deleteFile(path);
+    els.editorContent.value = '';
+    state.editorStatusText = `Deleted ${path}.`;
+    addLog(`Deleted ${path}.`, 'warn');
+    await refreshDeviceState();
+  } catch (err) {
+    state.editorErrorText = `Delete failed: ${err.message}`;
+    addLog(`delete_file(${path}) failed: ${err.message}`, 'error');
+  } finally {
+    state.editBusy = false;
+    renderAll();
+  }
+}
+
+async function handleSaveConfig(event) {
+  event.preventDefault();
+  if (!isBleEditMode() || !isSdHealthy() || isAnyEditOperationBusy()) {
+    return;
+  }
+
+  const configPayload = {
+    deviceName: els.cfgDeviceName.value.trim() || 'ScriptKnife',
+    volumeLabel: els.cfgVolumeLabel.value.trim() || 'TDONGLE',
+    keyDelayMs: Number.parseInt(els.cfgKeyDelay.value, 10) || 8,
+    shellDelayMs: Number.parseInt(els.cfgShellDelay.value, 10) || 600,
+    uacDelayMs: Number.parseInt(els.cfgUacDelay.value, 10) || 1500,
+    cmdReadyDelayMs: Number.parseInt(els.cfgCmdReadyDelay.value, 10) || 800,
+    lineDelayMs: Number.parseInt(els.cfgLineDelay.value, 10) || 0,
+    requireConfirmTap: Boolean(els.cfgConfirmTap.checked),
+  };
+
+  state.editBusy = true;
+  state.configStatusText = 'Saving /config.json...';
+  renderAll();
+
+  try {
+    const res = await bleClient.setConfig(configPayload);
+    const saved = res?.config || configPayload;
+    state.config = saved;
+    populateConfigForm(saved);
+    state.configStatusText = 'Saved /config.json successfully.';
+    addLog('Saved dongle configuration (/config.json).', 'ok');
+  } catch (err) {
+    state.configStatusText = `Save failed: ${err.message}`;
+    addLog(`set_config failed: ${err.message}`, 'error');
+  } finally {
+    state.editBusy = false;
+    renderAll();
+  }
+}
+
+async function handleLargerFramesToggle() {
+  if (!bleClient.isConnected() || isAnyEditOperationBusy()) {
+    els.largerFramesToggle.checked = state.largerFramesEnabled;
+    return;
+  }
+
+  const wantLarger = Boolean(els.largerFramesToggle.checked);
+  state.mtuChanging = true;
+  renderAll();
+
+  try {
+    const res = await bleClient.configureNegotiatedChunkSize(state.status, wantLarger);
+    if (state.status) {
+      state.status = {
+        ...state.status,
+        chunkMaxBytes: res.chunkMaxBytes,
+        negotiatedMtu: res.negotiatedMtu ?? state.status.negotiatedMtu,
+        maxSupportedChunkBytes: res.maxSupportedChunkBytes ?? state.status.maxSupportedChunkBytes,
+      };
+    }
+    state.largerFramesEnabled = !res.fallback && res.chunkMaxBytes > BLE_BASELINE_CHUNK_BYTES;
+    if (wantLarger && res.fallback) {
+      addLog(
+        `Negotiated larger frames unavailable (${res.error?.message || 'MTU <= 23'}); using 20 B baseline.`,
+        'warn',
+      );
+    } else if (state.largerFramesEnabled) {
+      addLog(`Negotiated larger frames enabled: ${res.chunkMaxBytes} B per chunk.`, 'ok');
+    } else {
+      addLog('Switched back to 20 B baseline frame size.');
+    }
+  } catch (err) {
+    state.largerFramesEnabled = false;
+    addLog(`Frame size change failed (${err.message}); using 20 B baseline.`, 'error');
+  } finally {
+    state.mtuChanging = false;
+    renderAll();
   }
 }
 
@@ -549,6 +1182,27 @@ els.refreshBtn.addEventListener('click', handleRefreshClick);
 els.stopBtn.addEventListener('click', handleStopClick);
 els.testForm.addEventListener('submit', handleSubmitLabel);
 els.labelInput.addEventListener('input', updateLabelValidationUi);
+
+els.toggleEditModeBtn.addEventListener('click', handleToggleEditMode);
+els.loadFileBtn.addEventListener('click', () => loadFileIntoEditor(els.editorPathInput.value));
+els.loadSidecarBtn.addEventListener('click', () =>
+  loadSidecarIntoEditor(deriveSidecarPath(els.editorPathInput.value.trim())),
+);
+els.newScriptBtn.addEventListener('click', handleNewScriptClick);
+els.editorFileUpload.addEventListener('change', handleLocalFileUpload);
+els.editorPathInput.addEventListener('input', () => {
+  state.editorErrorText = '';
+  updateEditorControls();
+});
+els.editorContent.addEventListener('input', () => {
+  state.editorErrorText = '';
+  updateEditorControls();
+});
+els.saveFileBtn.addEventListener('click', handleSaveFile);
+els.deleteFileBtn.addEventListener('click', handleDeleteFile);
+els.configForm.addEventListener('submit', handleSaveConfig);
+els.largerFramesToggle.addEventListener('change', handleLargerFramesToggle);
+
 els.clearLogBtn.addEventListener('click', () => {
   state.logs = [];
   renderLogs();

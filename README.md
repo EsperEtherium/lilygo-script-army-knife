@@ -152,3 +152,13 @@ Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script bi
 - [x] **HW-1.7 Disconnect Cancel & No Replay (`PASSED`):** Verified disabling Bluetooth mid-typing aborts immediately on the dongle with no replay on reconnect.
 - [x] **HW-1.8 Offline Android HTTPS PWA (`PASSED`):** Installed PWA from `https://esperetherium.github.io/lilygo-script-army-knife/` on Android Chrome, enabled Airplane Mode (Wi-Fi & mobile data OFF) + Bluetooth ON, launched installed PWA offline, connected to dongle, and typed into Notepad.
 - [x] **HW-1.9 Absent / Unreadable MicroSD Resilience (`PASSED`):** Booted dongle without microSD card; LCD displays `"NO SD CARD"` with solid red LED while remaining responsive.
+
+---
+
+## 9. Gate 2 Hardware Acceptance Matrix (`PENDING — Spare MicroSD Card`)
+
+> Hardware-gated Milestone 2 verification (`BLE_EDIT` atomic file editing, disconnect recovery, and opt-in negotiated frame size `>20 B`). Run on a **spare FAT32 microSD card** formatted `TDONGLE` with `sd-template/` contents.
+
+- [ ] **HW-2.1 Atomic `BLE_EDIT` Mode Transition, Callback Drain & 12 KB File Round-Trip (`PENDING`):** Enter `BLE_EDIT` from the PWA while connected to a Windows PC; verify USB Mass Storage cleanly detaches on the host and LED turns Solid Amber; create/edit/read/delete scripts under `/scripts/` (including a full `12288`-byte file over the `20 B` baseline) and update `/config.json`; exit `BLE_EDIT` back to `RUN` and confirm read-only USB Mass Storage remounts cleanly on Windows with all changes intact and zero FAT32 corruption.
+- [ ] **HW-2.2 `BLE_EDIT` Mid-Transfer Disconnect Recovery & Zero Replay (`PENDING`):** Enter `BLE_EDIT`, start a multi-chunk `write_file`, and drop Bluetooth mid-transfer (disable Bluetooth on phone or close tab); verify the dongle discards any partial `.tmp` file, automatically returns to `RUN` mode with the prior file/config intact, the PWA resets to `20 B` baseline, and reconnecting never replays the aborted write.
+- [ ] **HW-2.3 Hardware-Gated Negotiated Frame Size (`>20 B` Opt-In & Fallback) (`PENDING`):** Verify `get_status` reports `negotiatedMtu` and `maxSupportedChunkBytes` while every new session starts at `20 B`; enable **"Use Negotiated Larger Frames (>20 B)"** in the PWA (`set_chunk_size` up to `180 B`), confirm noticeably faster 12 KB `read_file`/`write_file` transfers on Android Chrome and desktop Chrome, and confirm disabling the toggle or reconnecting cleanly resets to the `20 B` baseline.

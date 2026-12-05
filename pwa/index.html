@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0b1117" />
     <meta
       name="description"
-      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 1)"
+      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 2: BLE_EDIT + 20B Baseline / Opt-In MTU)"
     />
     <title>LilyGO Script Army Knife</title>
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -21,7 +21,9 @@
           <img class="brand-icon" src="./icon.svg" alt="ScriptKnife icon" width="32" height="32" />
           <div>
             <h1>ScriptKnife</h1>
-            <p class="subtitle">LILYGO T-Dongle-S3 • Milestone 1 (20B BLE Baseline)</p>
+            <p class="subtitle">
+              LILYGO T-Dongle-S3 • Milestone 2 (BLE_EDIT + 20B Baseline / Opt-In MTU)
+            </p>
           </div>
         </div>
         <div class="header-badges">
@@ -64,6 +66,128 @@
         </p>
       </section>
 
+      <section id="edit-card" class="card card-wide">
+        <div class="card-header card-header-wrap">
+          <div class="header-title-group">
+            <h2>BLE Edit Mode &amp; Script Editor</h2>
+            <span id="editor-mode-chip" class="badge badge-muted">Read-Only Preview</span>
+          </div>
+          <button id="toggle-edit-mode-btn" type="button" class="btn btn-warn" disabled>
+            Enter BLE_EDIT
+          </button>
+        </div>
+
+        <div id="ble-edit-banner" class="banner banner-warn" hidden>
+          <strong>BLE_EDIT Active:</strong> USB Mass Storage is detached on the PC while the dongle
+          writes to the microSD card. Disconnecting BLE automatically returns the dongle to
+          <code>RUN</code> mode, discards incomplete writes, and never replays them on reconnect.
+        </div>
+
+        <div class="editor-path-bar">
+          <label for="editor-path-input" class="sr-only">Editable file path</label>
+          <input
+            id="editor-path-input"
+            type="text"
+            value="/scripts/sample-readme.txt"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="/scripts/my-script.ps1"
+            disabled
+          />
+          <div class="editor-path-actions">
+            <button id="load-file-btn" type="button" class="btn btn-small btn-secondary" disabled>
+              Load
+            </button>
+            <button id="load-sidecar-btn" type="button" class="btn btn-small btn-secondary" disabled>
+              Sidecar .json
+            </button>
+            <button id="new-script-btn" type="button" class="btn btn-small btn-secondary" disabled>
+              New Script
+            </button>
+            <label id="upload-file-label" class="btn btn-small btn-secondary file-upload-btn is-disabled">
+              <span>Upload Local</span>
+              <input id="editor-file-upload" type="file" disabled />
+            </label>
+          </div>
+        </div>
+
+        <label for="editor-content" class="sr-only">File content</label>
+        <textarea
+          id="editor-content"
+          class="code-editor"
+          rows="10"
+          spellcheck="false"
+          placeholder="Click any script in the MicroSD Catalog to preview (RUN) or edit (BLE_EDIT)..."
+          readonly
+        ></textarea>
+
+        <div class="editor-footer">
+          <div class="editor-meta">
+            <span id="editor-byte-counter" class="byte-counter">0 / 12288 bytes</span>
+            <span id="editor-status" class="muted small">Connect to browse or edit files.</span>
+          </div>
+          <div class="editor-actions">
+            <button id="save-file-btn" type="button" class="btn btn-primary" disabled>
+              Save File
+            </button>
+            <button id="delete-file-btn" type="button" class="btn btn-danger-outline" disabled>
+              Delete File
+            </button>
+          </div>
+        </div>
+        <p id="editor-error" class="field-error" hidden></p>
+
+        <details id="config-editor-details" class="config-drawer">
+          <summary class="config-drawer-summary">
+            <span>Dongle Config Editor (<code>/config.json</code>)</span>
+            <span id="config-mode-hint" class="muted small">Read-only in RUN</span>
+          </summary>
+          <form id="config-editor-form" class="config-form" novalidate>
+            <div class="config-grid">
+              <label class="config-field">
+                <span class="field-label">Device Name</span>
+                <input id="cfg-device-name" type="text" maxlength="32" disabled />
+              </label>
+              <label class="config-field">
+                <span class="field-label">Volume Label</span>
+                <input id="cfg-volume-label" type="text" maxlength="11" disabled />
+              </label>
+              <label class="config-field">
+                <span class="field-label">Key Delay (ms, 2–100)</span>
+                <input id="cfg-key-delay" type="number" min="2" max="100" step="1" disabled />
+              </label>
+              <label class="config-field">
+                <span class="field-label">Shell Delay (ms, 100–5000)</span>
+                <input id="cfg-shell-delay" type="number" min="100" max="5000" step="10" disabled />
+              </label>
+              <label class="config-field">
+                <span class="field-label">UAC Delay (ms, 500–10000)</span>
+                <input id="cfg-uac-delay" type="number" min="500" max="10000" step="50" disabled />
+              </label>
+              <label class="config-field">
+                <span class="field-label">CMD Ready Delay (ms, 100–10000)</span>
+                <input id="cfg-cmd-ready-delay" type="number" min="100" max="10000" step="50" disabled />
+              </label>
+              <label class="config-field">
+                <span class="field-label">Line Delay (ms, 0–500)</span>
+                <input id="cfg-line-delay" type="number" min="0" max="500" step="5" disabled />
+              </label>
+              <label class="config-field config-checkbox-field">
+                <input id="cfg-confirm-tap" type="checkbox" disabled />
+                <span class="field-label">Require Physical Confirm Tap</span>
+              </label>
+            </div>
+            <div class="config-actions">
+              <span id="config-status" class="muted small"></span>
+              <button id="save-config-btn" type="submit" class="btn btn-primary" disabled>
+                Save Config
+              </button>
+            </div>
+          </form>
+        </details>
+      </section>
+
       <section class="card">
         <div class="card-header">
           <h2>Test Label Smoke Action</h2>
@@ -99,26 +223,32 @@
 
       <section class="card">
         <div class="card-header">
-          <h2>MicroSD Catalog (Read-Only)</h2>
+          <h2>MicroSD Catalog</h2>
           <span id="catalog-count" class="chip">0</span>
         </div>
         <p id="catalog-empty" class="muted">
-          Connect to view read-only scripts on the microSD card.
+          Connect to browse scripts on the microSD card. Click any script to open in the editor.
         </p>
         <ul id="catalog-list" class="catalog-list"></ul>
       </section>
 
-      <section class="card">
+      <section class="card card-wide">
         <div class="card-header">
-          <h2>Dongle Info &amp; Button Guide</h2>
+          <h2>Dongle Info, Negotiated Frame Size &amp; Button Guide</h2>
         </div>
-        <dl class="kv-grid">
+        <dl class="kv-grid kv-grid-wide">
           <dt>BLE Name</dt>
           <dd id="info-ble-name">--</dd>
-          <dt>Baseline Chunk</dt>
+          <dt>Active Chunk</dt>
           <dd id="info-chunk-size">20 B</dd>
-          <dt>Wire Limit (M1)</dt>
-          <dd id="info-wire-limit">4096 B</dd>
+          <dt>Negotiated MTU</dt>
+          <dd id="info-negotiated-mtu">--</dd>
+          <dt>Max Supported Chunk</dt>
+          <dd id="info-max-chunk">20 B</dd>
+          <dt>Wire Limit</dt>
+          <dd id="info-wire-limit">24576 B</dd>
+          <dt>File Limit</dt>
+          <dd id="info-file-limit">12288 B</dd>
           <dt>Volume Label</dt>
           <dd id="info-volume-label">--</dd>
           <dt>Key Delay</dt>
@@ -126,6 +256,18 @@
           <dt>Physical Confirm</dt>
           <dd id="info-confirm-tap">--</dd>
         </dl>
+
+        <div class="mtu-optin-box">
+          <label class="toggle-row" for="larger-frames-toggle">
+            <input id="larger-frames-toggle" type="checkbox" disabled />
+            <span><strong>Use Negotiated Larger Frames (&gt;20 B)</strong></span>
+          </label>
+          <p id="frame-size-hint" class="muted small">
+            20 B baseline active by default on every new BLE connection. Enable after connect when
+            the device reports maxSupportedChunkBytes &gt; 20.
+          </p>
+        </div>
+
         <p class="muted small">
           <strong>GPIO0 Button:</strong> Short press (&lt;1s) cycles LCD page • Hold 2.5–4.5s opens
           60s pairing window with 6-digit passkey • Hold &ge;8s clears all BLE bonds.

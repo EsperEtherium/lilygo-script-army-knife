@@ -4,15 +4,30 @@ import test from 'node:test';
 
 import {
   BLE_BASELINE_CHUNK_BYTES,
+  BLE_MAX_NEGOTIATED_CHUNK_BYTES,
   BLE_REASSEMBLY_TIMEOUT_MS,
   BLE_UUIDS,
   FrameDecoder,
+  MAX_EDITABLE_FILE_BYTES,
   MAX_TEST_LABEL_BYTES,
   MAX_WIRE_MESSAGE_BYTES_M1,
+  MAX_WIRE_MESSAGE_BYTES_M2,
   ScriptKnifeBleClient,
+  base64ToBytes,
+  base64ToUtf8,
+  bytesToBase64,
   encodeFrames,
+  isDeletablePath,
+  isSafeEditablePath,
+  isSafeScriptFilename,
+  utf8ToBase64,
   validateTestLabel,
 } from '../../pwa/ble-protocol.js';
+
+const SAK_CONSTANTS_H = readFileSync(
+  new URL('../../firmware/lib/sak_core/include/sak_constants.h', import.meta.url),
+  'utf8',
+);
 
 const VECTORS = JSON.parse(
   readFileSync(new URL('../vectors/ble_framing_vectors.json', import.meta.url), 'utf8'),
@@ -64,9 +79,11 @@ class MockEventTarget {
 }
 
 class MockBleEnvironment {
-  constructor({ deviceName = 'ScriptKnife-1A2B', peripheralHandler } = {}) {
+  constructor({ deviceName = 'ScriptKnife-1A2B', peripheralHandler, maxWireBytes = MAX_WIRE_MESSAGE_BYTES_M2 } = {}) {
     this.deviceName = deviceName;
     this.peripheralHandler = peripheralHandler;
+    this.maxWireBytes = maxWireBytes;
+    this.activeChunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
     this.requestCalls = [];
     this.connectCount = 0;
     this.recordedWrites = [];
@@ -100,8 +117,8 @@ class MockBleEnvironment {
     });
   }
 
-  async sendPeripheralJson(obj, { chunkMaxBytes = 20, msgId = 1, withOffset = true } = {}) {
-    const frames = encodeFrames(msgId, JSON.stringify(obj), chunkMaxBytes, MAX_WIRE_MESSAGE_BYTES_M1);
+  async sendPeripheralJson(obj, { chunkMaxBytes = this.activeChunkMaxBytes, msgId = 1, withOffset = true } = {}) {
+    const frames = encodeFrames(msgId, JSON.stringify(obj), chunkMaxBytes, this.maxWireBytes);
     for (const frame of frames) {
       this.emitRxNotification(frame, { withOffset });
       await Promise.resolve();
@@ -141,6 +158,7 @@ class MockGattServer {
   async connect() {
     this.connected = true;
     this.env.connectCount += 1;
+    this.env.activeChunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
     this.env.sessionWrites.push([]);
     this.service.resetSession();
     return this;
@@ -165,7 +183,7 @@ class MockGattServer {
 class MockGattService {
   constructor(env) {
     this.env = env;
-    this.rxDecoder = new FrameDecoder(MAX_WIRE_MESSAGE_BYTES_M1, BLE_REASSEMBLY_TIMEOUT_MS);
+    this.rxDecoder = new FrameDecoder(env.maxWireBytes, BLE_REASSEMBLY_TIMEOUT_MS);
     this.txChar = new MockTxCharacteristic(env, this);
     this.rxChar = new MockRxCharacteristic();
     this.env.currentRxChar = this.rxChar;
@@ -202,7 +220,10 @@ class MockTxCharacteristic {
       const bytes = value instanceof Uint8Array
         ? new Uint8Array(value)
         : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-      assert.ok(bytes.length <= BLE_BASELINE_CHUNK_BYTES, `Chunk ${bytes.length} exceeds 20 bytes`);
+      assert.ok(
+        bytes.length <= this.env.activeChunkMaxBytes,
+        `Chunk ${bytes.length} exceeds active chunk max ${this.env.activeChunkMaxBytes} bytes`,
+      );
       this.env.recordedWrites.push(bytes);
       this.env.sessionWrites[this.env.sessionWrites.length - 1].push(bytes);
 
@@ -237,20 +258,40 @@ class MockRxCharacteristic extends MockEventTarget {
   }
 }
 
-test('BLE UUIDs and Milestone 1 baseline constants match sak_constants.h', () => {
+test('BLE UUIDs and Milestone 1/2 constants match sak_constants.h', () => {
+  const extractCppInt = (sym) => {
+    const m = SAK_CONSTANTS_H.match(new RegExp(`\\b${sym}\\s*=\\s*(\\d+)\\s*;`));
+    assert.ok(m, `Missing ${sym} in sak_constants.h`);
+    return Number.parseInt(m[1], 10);
+  };
+
   assert.equal(BLE_UUIDS.SERVICE, '4f9a0001-7c3b-4e82-9a1d-5b6c7d8e9f00');
   assert.equal(BLE_UUIDS.CTRL_TX, '4f9a0002-7c3b-4e82-9a1d-5b6c7d8e9f00');
   assert.equal(BLE_UUIDS.CTRL_RX, '4f9a0003-7c3b-4e82-9a1d-5b6c7d8e9f00');
+  assert.equal(BLE_BASELINE_CHUNK_BYTES, extractCppInt('BLE_BASELINE_CHUNK_BYTES'));
   assert.equal(BLE_BASELINE_CHUNK_BYTES, 20);
+  assert.equal(BLE_MAX_NEGOTIATED_CHUNK_BYTES, extractCppInt('BLE_MAX_NEGOTIATED_CHUNK_BYTES'));
+  assert.equal(BLE_MAX_NEGOTIATED_CHUNK_BYTES, 180);
+  assert.equal(MAX_WIRE_MESSAGE_BYTES_M1, extractCppInt('MAX_WIRE_MESSAGE_BYTES_M1'));
   assert.equal(MAX_WIRE_MESSAGE_BYTES_M1, 4096);
+  assert.equal(MAX_WIRE_MESSAGE_BYTES_M2, extractCppInt('MAX_WIRE_MESSAGE_BYTES_M2'));
+  assert.equal(MAX_WIRE_MESSAGE_BYTES_M2, 24576);
+  assert.equal(MAX_EDITABLE_FILE_BYTES, extractCppInt('MAX_EDITABLE_FILE_BYTES'));
+  assert.equal(MAX_EDITABLE_FILE_BYTES, 12288);
+  assert.equal(BLE_REASSEMBLY_TIMEOUT_MS, extractCppInt('BLE_REASSEMBLY_TIMEOUT_MS'));
   assert.equal(BLE_REASSEMBLY_TIMEOUT_MS, 5000);
+  assert.equal(MAX_TEST_LABEL_BYTES, extractCppInt('MAX_TEST_LABEL_BYTES'));
   assert.equal(MAX_TEST_LABEL_BYTES, 64);
 });
 
 test('Shared framingCases vectors from tests/vectors/ble_framing_vectors.json', () => {
   assert.equal(VECTORS.schema, 1);
   assert.ok(Array.isArray(VECTORS.framingCases));
-  assert.ok(VECTORS.framingCases.length >= 4);
+  assert.ok(VECTORS.framingCases.length >= 5);
+  assert.ok(
+    VECTORS.framingCases.some((tc) => tc.name === 'multi_chunk_180b_negotiated_m2' && tc.chunkMaxBytes === 180),
+    'Expected shared 180-byte Milestone 2 framing vector',
+  );
 
   for (const tc of VECTORS.framingCases) {
     if (tc.expectEncodeRejected) {
@@ -647,5 +688,409 @@ test('ScriptKnifeBleClient emits local FRAME_TIMEOUT when multi-chunk RX stalls 
   // Client continues working cleanly on next complete message
   const status = await client.getStatus();
   assert.equal(status.mode, 'RUN');
+  await client.disconnect();
+});
+
+test('Base64 and path validation helpers match firmware rules strictly', () => {
+  // Binary round-trip across all 256 byte values
+  const allBytes = new Uint8Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    allBytes[i] = i;
+  }
+  const b64All = bytesToBase64(allBytes);
+  assert.deepEqual(base64ToBytes(b64All), allBytes);
+
+  // Empty & UTF-8 round-trip
+  assert.equal(bytesToBase64(new Uint8Array(0)), '');
+  assert.deepEqual(base64ToBytes(''), new Uint8Array(0));
+  const utf8Sample = 'Write-Output "café — 🚀"\r\n';
+  assert.equal(base64ToUtf8(utf8ToBase64(utf8Sample)), utf8Sample);
+
+  // Strict malformed Base64 rejections matching firmware file_codec.cpp
+  for (const bad of ['abc', 'ab$d', 'a=bc', '====', 'ab=c', 'ab==cd==', 'YWJ\n', 'AR==', 'YWF=']) {
+    assert.throws(
+      () => base64ToBytes(bad),
+      (err) => err instanceof Error && err.code === 'INVALID_BASE64',
+      `Expected INVALID_BASE64 for ${JSON.stringify(bad)}`,
+    );
+  }
+
+  // Filename & path rules matching firmware script_catalog.cpp and file_codec.cpp
+  assert.equal(isSafeScriptFilename('sample-readme.txt'), true);
+  assert.equal(isSafeScriptFilename('win_diag_01.PS1'), true);
+  assert.equal(isSafeScriptFilename('.hidden.ps1'), false);
+  assert.equal(isSafeScriptFilename('-flag.ps1'), false);
+  assert.equal(isSafeScriptFilename('trailing.'), false);
+  assert.equal(isSafeScriptFilename('foo..bar.ps1'), false);
+  assert.equal(isSafeScriptFilename('sub/file.ps1'), false);
+  assert.equal(isSafeScriptFilename('space name.ps1'), false);
+
+  assert.equal(isSafeEditablePath('/config.json'), true);
+  assert.equal(isSafeEditablePath('/scripts/test.ps1'), true);
+  assert.equal(isSafeEditablePath('/scripts/test.json'), true);
+  assert.equal(isSafeEditablePath('/scripts/test.SH'), true);
+  assert.equal(isSafeEditablePath('/.scriptknife-media.json'), false);
+  assert.equal(isSafeEditablePath('/scripts/payload.exe'), false);
+  assert.equal(isSafeEditablePath('/scripts/../config.json'), false);
+
+  assert.equal(isDeletablePath('/scripts/test.ps1'), true);
+  assert.equal(isDeletablePath('/scripts/test.json'), true);
+  assert.equal(isDeletablePath('/config.json'), false);
+  assert.equal(isDeletablePath('/.scriptknife-media.json'), false);
+  assert.equal(isDeletablePath('/scripts/'), false);
+});
+
+test('Milestone 2 exact 12288-byte file round-trip inside 24576-byte wire limit vs 12289-byte client rejection', async () => {
+  const storage = new Map();
+  let lastWireJsonLength = 0;
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      if (msg.cmd === 'write_file') {
+        lastWireJsonLength = JSON.stringify(msg).length;
+        const decoded = base64ToBytes(msg.params.contentBase64);
+        assert.equal(decoded.length, MAX_EDITABLE_FILE_BYTES);
+        storage.set(msg.params.path, decoded);
+        await env.sendPeripheralJson(
+          { id: msg.id, ok: true, data: { path: msg.params.path, sizeBytes: decoded.length } },
+          { msgId: 30 },
+        );
+      } else if (msg.cmd === 'read_file') {
+        const stored = storage.get(msg.params.path);
+        assert.ok(stored, 'Expected stored file');
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              path: msg.params.path,
+              sizeBytes: stored.length,
+              contentBase64: bytesToBase64(stored),
+            },
+          },
+          { msgId: 31 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({
+    bluetooth: env.createBluetooth(),
+  });
+  await client.connect();
+  assert.equal(client.getMaxWireBytes(), MAX_WIRE_MESSAGE_BYTES_M2);
+  assert.equal(client.getChunkMaxBytes(), BLE_BASELINE_CHUNK_BYTES);
+
+  // 12289-byte raw file MUST be rejected client-side BEFORE encoding or sending any BLE write.
+  const tooBig = new Uint8Array(MAX_EDITABLE_FILE_BYTES + 1);
+  tooBig.fill(0x41);
+  await assert.rejects(
+    () => client.writeFile('/scripts/too-big.txt', tooBig),
+    (err) => err instanceof Error && err.code === 'FILE_TOO_LARGE',
+  );
+  assert.equal(env.recordedWrites.length, 0, 'Oversized file must emit zero BLE writes');
+
+  // Exact 12288-byte binary buffer round-trips cleanly over 20B baseline within 24576B wire limit.
+  const exact12k = new Uint8Array(MAX_EDITABLE_FILE_BYTES);
+  for (let i = 0; i < exact12k.length; i += 1) {
+    exact12k[i] = (i * 13 + 7) & 0xff;
+  }
+  const writeRes = await client.writeFile('/scripts/exact12k.txt', exact12k);
+  assert.deepEqual(writeRes, { path: '/scripts/exact12k.txt', sizeBytes: 12288 });
+  assert.ok(lastWireJsonLength > 16384 && lastWireJsonLength < MAX_WIRE_MESSAGE_BYTES_M2);
+  assert.ok(env.recordedWrites.length > 1000, 'Expected >1000 20-byte chunks for 12KB write');
+
+  const readRes = await client.readFile('/scripts/exact12k.txt');
+  assert.equal(readRes.path, '/scripts/exact12k.txt');
+  assert.equal(readRes.sizeBytes, 12288);
+  assert.deepEqual(readRes.bytes, exact12k);
+
+  await client.disconnect();
+});
+
+test('Milestone 2 negotiated chunkMaxBytes=180 round-trip, fallback on failure/unknown MTU, and reset on disconnect', async () => {
+  let failSetChunkSize = false;
+  const maxChunkSeenPerCmd = new Map();
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      if (msg.cmd === 'set_chunk_size') {
+        if (failSetChunkSize) {
+          await env.sendPeripheralJson(
+            {
+              id: msg.id,
+              ok: false,
+              error: { code: 'INVALID_PARAMS', message: 'Chunk size rejected' },
+            },
+            { msgId: 40 },
+          );
+          return;
+        }
+        env.activeChunkMaxBytes = msg.params.chunkMaxBytes;
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              chunkMaxBytes: msg.params.chunkMaxBytes,
+              negotiatedMtu: 247,
+              maxSupportedChunkBytes: 180,
+            },
+          },
+          { msgId: 41 },
+        );
+      } else if (msg.cmd === 'write_file') {
+        const sessionChunks = env.sessionWrites[env.sessionWrites.length - 1];
+        const maxLen = Math.max(...sessionChunks.map((c) => c.length));
+        maxChunkSeenPerCmd.set(msg.params.path, maxLen);
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              path: msg.params.path,
+              sizeBytes: base64ToBytes(msg.params.contentBase64).length,
+            },
+          },
+          { msgId: 42 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  // Unknown or <=20 maxSupportedChunkBytes stays on 20B baseline with fallback=true.
+  const unknownRes = await client.configureNegotiatedChunkSize({ negotiatedMtu: 23 }, true);
+  assert.deepEqual(unknownRes, { chunkMaxBytes: 20, fallback: true });
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  const smallRes = await client.configureNegotiatedChunkSize(
+    { negotiatedMtu: 23, maxSupportedChunkBytes: 20 },
+    true,
+  );
+  assert.deepEqual(smallRes, { chunkMaxBytes: 20, fallback: true });
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  // When set_chunk_size fails, falls back cleanly to 20B.
+  failSetChunkSize = true;
+  const failedRes = await client.configureNegotiatedChunkSize(
+    { negotiatedMtu: 247, maxSupportedChunkBytes: 180 },
+    true,
+  );
+  assert.equal(failedRes.chunkMaxBytes, 20);
+  assert.equal(failedRes.fallback, true);
+  assert.ok(failedRes.error instanceof Error);
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  // When enabled and supported, upgrades to 180B and writes >20B frames.
+  failSetChunkSize = false;
+  const upgraded = await client.configureNegotiatedChunkSize(
+    { negotiatedMtu: 247, maxSupportedChunkBytes: 180 },
+    true,
+  );
+  assert.equal(upgraded.chunkMaxBytes, 180);
+  assert.equal(upgraded.fallback, false);
+  assert.equal(client.getChunkMaxBytes(), 180);
+
+  const scriptBody = 'Write-Output "Hello-180B-Negotiated-Frames"\n'.repeat(20);
+  const wRes = await client.writeFile('/scripts/fast-180b.ps1', scriptBody);
+  assert.equal(wRes.path, '/scripts/fast-180b.ps1');
+  assert.equal(maxChunkSeenPerCmd.get('/scripts/fast-180b.ps1'), 180);
+
+  // Disconnect MUST reset chunkMaxBytes back to 20B baseline.
+  env.triggerPeripheralDisconnect();
+  assert.equal(client.isConnected(), false);
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  // Reconnect also starts at 20B baseline; opt-out resets to 20B.
+  await client.connect();
+  assert.equal(client.getChunkMaxBytes(), 20);
+  await client.configureNegotiatedChunkSize({ negotiatedMtu: 247, maxSupportedChunkBytes: 180 }, true);
+  assert.equal(client.getChunkMaxBytes(), 180);
+  const optOut = await client.configureNegotiatedChunkSize(
+    { negotiatedMtu: 247, maxSupportedChunkBytes: 180 },
+    false,
+  );
+  assert.deepEqual(optOut, { chunkMaxBytes: 20, fallback: true });
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  await client.disconnect();
+});
+
+test('deleteFile blocks protected paths, setMode blocks USB_WRITE, setConfig & mode_changed work cleanly', async () => {
+  const receivedCommands = [];
+  const receivedEvents = [];
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      receivedCommands.push(msg);
+      if (msg.cmd === 'set_mode') {
+        await env.sendPeripheralJson(
+          { event: 'mode_changed', mode: msg.params.mode, sdHealthy: true, sdStatus: 'OK' },
+          { msgId: 50 },
+        );
+        await env.sendPeripheralJson(
+          { id: msg.id, ok: true, data: { mode: msg.params.mode, sdHealthy: true, sdStatus: 'OK' } },
+          { msgId: 51 },
+        );
+      } else if (msg.cmd === 'delete_file') {
+        await env.sendPeripheralJson(
+          { id: msg.id, ok: true, data: { path: msg.params.path } },
+          { msgId: 52 },
+        );
+      } else if (msg.cmd === 'set_config') {
+        await env.sendPeripheralJson(
+          { id: msg.id, ok: true, data: { config: msg.params.config } },
+          { msgId: 53 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({
+    bluetooth: env.createBluetooth(),
+    onEvent: (evt) => receivedEvents.push(evt),
+  });
+  await client.connect();
+
+  // Protected paths rejected client-side with PROTECTED_PATH and zero BLE writes.
+  await assert.rejects(
+    () => client.deleteFile('/config.json'),
+    (err) => err instanceof Error && err.code === 'PROTECTED_PATH',
+  );
+  await assert.rejects(
+    () => client.deleteFile('/.scriptknife-media.json'),
+    (err) => err instanceof Error && err.code === 'PROTECTED_PATH',
+  );
+  await assert.rejects(
+    () => client.deleteFile('/scripts/../evil.ps1'),
+    (err) => err instanceof Error && err.code === 'INVALID_PATH',
+  );
+
+  // USB_WRITE and invalid modes rejected client-side with zero BLE writes.
+  await assert.rejects(
+    () => client.setMode('USB_WRITE'),
+    (err) => err instanceof Error && err.code === 'MODE_UNSUPPORTED',
+  );
+  await assert.rejects(
+    () => client.setMode('UNKNOWN'),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  assert.equal(env.recordedWrites.length, 0);
+
+  // Valid setMode('BLE_EDIT'), setConfig, deleteFile succeed and mode_changed event is routed.
+  const modeRes = await client.setMode('BLE_EDIT');
+  assert.deepEqual(modeRes, { mode: 'BLE_EDIT', sdHealthy: true, sdStatus: 'OK' });
+  assert.deepEqual(receivedEvents, [
+    { event: 'mode_changed', mode: 'BLE_EDIT', sdHealthy: true, sdStatus: 'OK' },
+  ]);
+
+  const cfg = {
+    deviceName: 'ScriptKnife-Lab',
+    volumeLabel: 'TDONGLE',
+    keyDelayMs: 10,
+    shellDelayMs: 600,
+    uacDelayMs: 1500,
+    cmdReadyDelayMs: 800,
+    lineDelayMs: 25,
+    requireConfirmTap: true,
+  };
+  const cfgRes = await client.setConfig(cfg);
+  assert.deepEqual(cfgRes, { config: cfg });
+  assert.deepEqual(receivedCommands[1].params, { config: cfg });
+
+  const delRes = await client.deleteFile('/scripts/temp.ps1');
+  assert.deepEqual(delRes, { path: '/scripts/temp.ps1' });
+
+  await client.disconnect();
+});
+
+test('Edit-mode BLE disconnect rejects in-flight writeFile, resets chunk size to 20B, and NEVER replays on reconnect', async () => {
+  const sessionCommands = [];
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg, sessionIndex }) => {
+      sessionCommands.push({ sessionIndex, msg });
+      if (sessionIndex === 1 && msg.cmd === 'set_chunk_size') {
+        env.activeChunkMaxBytes = msg.params.chunkMaxBytes;
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              chunkMaxBytes: msg.params.chunkMaxBytes,
+              negotiatedMtu: 247,
+              maxSupportedChunkBytes: 180,
+            },
+          },
+          { msgId: 60 },
+        );
+        return;
+      }
+      if (sessionIndex === 1 && msg.cmd === 'write_file') {
+        // Drop connection mid-edit before sending response.
+        queueMicrotask(() => env.triggerPeripheralDisconnect());
+        return;
+      }
+      if (sessionIndex === 2 && msg.cmd === 'get_status') {
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              mode: 'RUN',
+              sdHealthy: true,
+              sdStatus: 'OK',
+              chunkMaxBytes: 20,
+              maxWireBytes: 24576,
+              maxFileBytes: 12288,
+              negotiatedMtu: 247,
+              maxSupportedChunkBytes: 180,
+              editable: false,
+            },
+          },
+          { msgId: 61 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+  await client.setChunkSize(180);
+  assert.equal(client.getChunkMaxBytes(), 180);
+
+  const inFlightWrite = client.writeFile('/scripts/aborted.ps1', 'Write-Output "AbortMe"\n');
+  const queuedSecondWrite = client.writeFile('/scripts/queued-never-send.ps1', 'Write-Output "Never"\n');
+
+  await assert.rejects(
+    inFlightWrite,
+    (err) => err instanceof Error && err.code === 'BLE_DISCONNECTED',
+  );
+  await assert.rejects(
+    queuedSecondWrite,
+    (err) => err instanceof Error && err.code === 'BLE_DISCONNECTED',
+  );
+  assert.equal(client.isConnected(), false);
+  assert.equal(client.getChunkMaxBytes(), 20);
+
+  // Reconnect as session 2: chunk size starts at 20B and NO write_file is ever replayed.
+  await client.connect();
+  assert.equal(client.getChunkMaxBytes(), 20);
+  const status2 = await client.getStatus();
+  assert.equal(status2.mode, 'RUN');
+
+  const session2Msgs = sessionCommands.filter((e) => e.sessionIndex === 2);
+  assert.equal(session2Msgs.length, 1);
+  assert.equal(session2Msgs[0].msg.cmd, 'get_status');
+  assert.equal(
+    sessionCommands.some((e) => e.sessionIndex === 2 && e.msg.cmd === 'write_file'),
+    false,
+    'Reconnect must NEVER replay cancelled write_file',
+  );
+
   await client.disconnect();
 });

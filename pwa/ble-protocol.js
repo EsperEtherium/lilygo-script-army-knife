@@ -1,6 +1,6 @@
-// Pure ES Module for Milestone 1 Web Bluetooth 20-byte framing,
-// raw-byte UTF-8 reassembly, and disconnect-safe command transport.
-// Zero external dependencies; works completely offline.
+// Pure ES Module for Milestone 2 Web Bluetooth framing (20B baseline + opt-in negotiated MTU),
+// strict Base64/path helpers, raw-byte UTF-8 reassembly, and disconnect-safe command transport.
+// Zero external dependencies; works completely offline in browsers and Node.js.
 
 export const BLE_UUIDS = Object.freeze({
   SERVICE: '4f9a0001-7c3b-4e82-9a1d-5b6c7d8e9f00',
@@ -10,12 +10,17 @@ export const BLE_UUIDS = Object.freeze({
 
 export const BLE_FRAME_HEADER_BYTES = 4;
 export const BLE_BASELINE_CHUNK_BYTES = 20;
+export const BLE_MAX_NEGOTIATED_CHUNK_BYTES = 180;
 export const BLE_FRAME_FLAG_START = 0x01;
 export const BLE_FRAME_FLAG_END = 0x02;
 
 export const MAX_WIRE_MESSAGE_BYTES_M1 = 4096;
+export const MAX_WIRE_MESSAGE_BYTES_M2 = 24576;
+export const MAX_EDITABLE_FILE_BYTES = 12288;
 export const BLE_REASSEMBLY_TIMEOUT_MS = 5000;
 export const MAX_TEST_LABEL_BYTES = 64;
+
+export const FILE_COMMAND_TIMEOUT_MS = 30000;
 
 export const FRAME_ERROR_CODES = Object.freeze({
   MALFORMED: 'FRAME_MALFORMED',
@@ -25,6 +30,12 @@ export const FRAME_ERROR_CODES = Object.freeze({
 });
 
 const ALLOWED_FLAG_MASK = BLE_FRAME_FLAG_START | BLE_FRAME_FLAG_END;
+const MAX_SCRIPT_FILENAME_BYTES = 128;
+const SCRIPTS_PREFIX = '/scripts/';
+const EDITABLE_EXTENSIONS = new Set(['.ps1', '.bat', '.cmd', '.sh', '.txt', '.json']);
+const PROTECTED_PATHS = new Set(['/config.json', '/.scriptknife-media.json']);
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
 const textEncoder = new TextEncoder();
 const textDecoderFatal = new TextDecoder('utf-8', { fatal: true });
 
@@ -56,6 +67,221 @@ function toUint8Array(input) {
     return new Uint8Array(input);
   }
   return null;
+}
+
+function decodeBase64Char(code) {
+  if (code >= 0x41 && code <= 0x5a) {
+    return code - 0x41; // 'A'-'Z'
+  }
+  if (code >= 0x61 && code <= 0x7a) {
+    return 26 + (code - 0x61); // 'a'-'z'
+  }
+  if (code >= 0x30 && code <= 0x39) {
+    return 52 + (code - 0x30); // '0'-'9'
+  }
+  if (code === 0x2b) {
+    return 62; // '+'
+  }
+  if (code === 0x2f) {
+    return 63; // '/'
+  }
+  return -1;
+}
+
+export function bytesToBase64(bytes) {
+  const raw = toUint8Array(bytes);
+  if (!raw) {
+    throw new BleProtocolError('Input must be a Uint8Array or ArrayBuffer', 'INVALID_PARAMS');
+  }
+  const len = raw.length;
+  if (len === 0) {
+    return '';
+  }
+
+  const out = [];
+  let i = 0;
+  while (i + 3 <= len) {
+    const triple = (raw[i] << 16) | (raw[i + 1] << 8) | raw[i + 2];
+    out.push(
+      BASE64_ALPHABET[(triple >> 18) & 0x3f],
+      BASE64_ALPHABET[(triple >> 12) & 0x3f],
+      BASE64_ALPHABET[(triple >> 6) & 0x3f],
+      BASE64_ALPHABET[triple & 0x3f],
+    );
+    i += 3;
+  }
+
+  const rem = len - i;
+  if (rem === 1) {
+    const b0 = raw[i];
+    out.push(
+      BASE64_ALPHABET[(b0 >> 2) & 0x3f],
+      BASE64_ALPHABET[(b0 << 4) & 0x3f],
+      '=',
+      '=',
+    );
+  } else if (rem === 2) {
+    const pair = (raw[i] << 8) | raw[i + 1];
+    out.push(
+      BASE64_ALPHABET[(pair >> 10) & 0x3f],
+      BASE64_ALPHABET[(pair >> 4) & 0x3f],
+      BASE64_ALPHABET[(pair << 2) & 0x3f],
+      '=',
+    );
+  }
+
+  return out.join('');
+}
+
+export function base64ToBytes(b64) {
+  if (typeof b64 !== 'string') {
+    throw new BleProtocolError('Base64 input must be a string', 'INVALID_BASE64');
+  }
+  const len = b64.length;
+  if (len === 0) {
+    return new Uint8Array(0);
+  }
+  if (len % 4 !== 0) {
+    throw new BleProtocolError('Base64 input length must be a multiple of 4', 'INVALID_BASE64');
+  }
+
+  let padding = 0;
+  if (b64.charCodeAt(len - 1) === 0x3d) {
+    padding += 1;
+    if (b64.charCodeAt(len - 2) === 0x3d) {
+      padding += 1;
+    }
+  }
+
+  const decodedLen = (len / 4) * 3 - padding;
+  const out = new Uint8Array(decodedLen);
+  let outPos = 0;
+
+  for (let i = 0; i < len; i += 4) {
+    const isLastQuantum = i + 4 === len;
+    const c0 = b64.charCodeAt(i);
+    const c1 = b64.charCodeAt(i + 1);
+    const c2 = b64.charCodeAt(i + 2);
+    const c3 = b64.charCodeAt(i + 3);
+
+    const v0 = decodeBase64Char(c0);
+    const v1 = decodeBase64Char(c1);
+    if (v0 < 0 || v1 < 0) {
+      throw new BleProtocolError('Malformed Base64 character', 'INVALID_BASE64');
+    }
+
+    if (c2 === 0x3d) {
+      if (!isLastQuantum || c3 !== 0x3d) {
+        throw new BleProtocolError('Invalid Base64 padding', 'INVALID_BASE64');
+      }
+      if ((v1 & 0x0f) !== 0) {
+        throw new BleProtocolError('Non-canonical Base64 padding bits', 'INVALID_BASE64');
+      }
+      out[outPos] = (v0 << 2) | (v1 >> 4);
+      outPos += 1;
+      continue;
+    }
+
+    const v2 = decodeBase64Char(c2);
+    if (v2 < 0) {
+      throw new BleProtocolError('Malformed Base64 character', 'INVALID_BASE64');
+    }
+
+    if (c3 === 0x3d) {
+      if (!isLastQuantum) {
+        throw new BleProtocolError('Invalid Base64 padding', 'INVALID_BASE64');
+      }
+      if ((v2 & 0x03) !== 0) {
+        throw new BleProtocolError('Non-canonical Base64 padding bits', 'INVALID_BASE64');
+      }
+      out[outPos] = (v0 << 2) | (v1 >> 4);
+      out[outPos + 1] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+      outPos += 2;
+      continue;
+    }
+
+    const v3 = decodeBase64Char(c3);
+    if (v3 < 0) {
+      throw new BleProtocolError('Malformed Base64 character', 'INVALID_BASE64');
+    }
+
+    out[outPos] = (v0 << 2) | (v1 >> 4);
+    out[outPos + 1] = ((v1 & 0x0f) << 4) | (v2 >> 2);
+    out[outPos + 2] = ((v2 & 0x03) << 6) | v3;
+    outPos += 3;
+  }
+
+  return out;
+}
+
+export function utf8ToBase64(str) {
+  if (typeof str !== 'string') {
+    throw new BleProtocolError('UTF-8 input must be a string', 'INVALID_PARAMS');
+  }
+  return bytesToBase64(textEncoder.encode(str));
+}
+
+export function base64ToUtf8(b64) {
+  const bytes = base64ToBytes(b64);
+  try {
+    return textDecoderFatal.decode(bytes);
+  } catch {
+    throw new BleProtocolError('Decoded Base64 is not valid UTF-8', 'INVALID_UTF8');
+  }
+}
+
+export function isSafeScriptFilename(name) {
+  if (typeof name !== 'string' || name.length === 0 || name.length > MAX_SCRIPT_FILENAME_BYTES) {
+    return false;
+  }
+  const first = name[0];
+  const last = name[name.length - 1];
+  if (first === '.' || first === '-' || last === '.') {
+    return false;
+  }
+  if (name.includes('..')) {
+    return false;
+  }
+  for (let i = 0; i < name.length; i += 1) {
+    const c = name.charCodeAt(i);
+    const isUpper = c >= 0x41 && c <= 0x5a;
+    const isLower = c >= 0x61 && c <= 0x7a;
+    const isDigit = c >= 0x30 && c <= 0x39;
+    const isAllowedPunct = c === 0x2e || c === 0x5f || c === 0x2d; // . _ -
+    if (!isUpper && !isLower && !isDigit && !isAllowedPunct) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isSafeEditablePath(path) {
+  if (typeof path !== 'string') {
+    return false;
+  }
+  if (path === '/config.json') {
+    return true;
+  }
+  if (path.length <= SCRIPTS_PREFIX.length || !path.startsWith(SCRIPTS_PREFIX)) {
+    return false;
+  }
+  const name = path.slice(SCRIPTS_PREFIX.length);
+  if (!isSafeScriptFilename(name)) {
+    return false;
+  }
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot + 1 >= name.length) {
+    return false;
+  }
+  const ext = name.slice(dot).toLowerCase();
+  return EDITABLE_EXTENSIONS.has(ext);
+}
+
+export function isDeletablePath(path) {
+  if (!isSafeEditablePath(path)) {
+    return false;
+  }
+  return path.length > SCRIPTS_PREFIX.length && path.startsWith(SCRIPTS_PREFIX);
 }
 
 export function validateTestLabel(label) {
@@ -353,7 +579,7 @@ export class ScriptKnifeBleClient {
   constructor({
     bluetooth = globalThis.navigator?.bluetooth,
     chunkMaxBytes = BLE_BASELINE_CHUNK_BYTES,
-    maxWireBytes = MAX_WIRE_MESSAGE_BYTES_M1,
+    maxWireBytes = MAX_WIRE_MESSAGE_BYTES_M2,
     reassemblyTimeoutMs = BLE_REASSEMBLY_TIMEOUT_MS,
     commandTimeoutMs = 15000,
     nowFn = () => Date.now(),
@@ -391,6 +617,14 @@ export class ScriptKnifeBleClient {
 
   getDeviceName() {
     return this.#device?.name || '';
+  }
+
+  getChunkMaxBytes() {
+    return this.#chunkMaxBytes;
+  }
+
+  getMaxWireBytes() {
+    return this.#maxWireBytes;
   }
 
   async connect() {
@@ -432,6 +666,7 @@ export class ScriptKnifeBleClient {
       this.#txChar = txChar;
       this.#rxChar = rxChar;
       this.#connected = true;
+      this.#chunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
       this.#decoder.reset();
       this.#writeQueue = Promise.resolve();
 
@@ -455,6 +690,7 @@ export class ScriptKnifeBleClient {
           // Ignore teardown error while surfacing original connect failure.
         }
       }
+      this.#chunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
       this.#decoder.reset();
       this.#device = null;
       this.#txChar = null;
@@ -517,6 +753,7 @@ export class ScriptKnifeBleClient {
     const wasActive = this.#connected || this.#pendingResponses.size > 0 || this.#device !== null;
     this.#sessionGeneration += 1;
     this.#connected = false;
+    this.#chunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
     this.#clearRxTimeoutTimer();
     this.#decoder.reset();
 
@@ -584,12 +821,12 @@ export class ScriptKnifeBleClient {
       return;
     }
 
-    if (parsed.event === 'action_progress') {
-      this.#onEvent?.(parsed);
-      return;
-    }
     if (parsed.event === 'frame_error') {
       this.#onFrameError?.(parsed);
+      return;
+    }
+    if (typeof parsed.event === 'string' && parsed.event.length > 0) {
+      this.#onEvent?.(parsed);
       return;
     }
 
@@ -617,7 +854,7 @@ export class ScriptKnifeBleClient {
     }
   }
 
-  async sendCommand(cmd, params = {}) {
+  async sendCommand(cmd, params = {}, options = {}) {
     if (!this.isConnected() || !this.#txChar) {
       throw new BleCommandError('Not connected to ScriptKnife dongle', 'BLE_DISCONNECTED');
     }
@@ -631,6 +868,10 @@ export class ScriptKnifeBleClient {
     const payloadJson = JSON.stringify({ id, cmd, params });
     const frames = encodeFrames(msgId, payloadJson, this.#chunkMaxBytes, this.#maxWireBytes);
     const sessionGen = this.#sessionGeneration;
+    const effectiveTimeoutMs =
+      typeof options.timeoutMs === 'number'
+        ? options.timeoutMs
+        : this.#commandTimeoutMs;
 
     return new Promise((resolve, reject) => {
       const entry = {
@@ -641,7 +882,7 @@ export class ScriptKnifeBleClient {
         timer: null,
       };
 
-      if (this.#commandTimeoutMs > 0) {
+      if (effectiveTimeoutMs > 0) {
         const timer = setTimeout(() => {
           const pending = this.#pendingResponses.get(id);
           if (!pending) {
@@ -652,7 +893,7 @@ export class ScriptKnifeBleClient {
           pending.reject(
             new BleCommandError(`Command '${cmd}' timed out waiting for BLE response`, 'COMMAND_TIMEOUT', id),
           );
-        }, this.#commandTimeoutMs);
+        }, effectiveTimeoutMs);
         timer.unref?.();
         entry.timer = timer;
       }
@@ -692,6 +933,13 @@ export class ScriptKnifeBleClient {
     });
   }
 
+  #fileTransferTimeoutMs() {
+    if (this.#commandTimeoutMs === 0) {
+      return 0;
+    }
+    return Math.max(this.#commandTimeoutMs, FILE_COMMAND_TIMEOUT_MS);
+  }
+
   getStatus() {
     return this.sendCommand('get_status', {});
   }
@@ -708,10 +956,150 @@ export class ScriptKnifeBleClient {
     return this.sendCommand('abort_run', { runId: typeof runId === 'string' ? runId : '' });
   }
 
+  async setMode(mode) {
+    if (mode === 'USB_WRITE') {
+      throw new BleProtocolError('USB_WRITE mode is not supported in Milestone 2', 'MODE_UNSUPPORTED');
+    }
+    if (mode !== 'RUN' && mode !== 'BLE_EDIT') {
+      throw new BleProtocolError(`Invalid mode: ${String(mode)}`, 'INVALID_PARAMS');
+    }
+    return this.sendCommand('set_mode', { mode });
+  }
+
+  async readFile(path) {
+    if (!isSafeEditablePath(path)) {
+      throw new BleProtocolError(`Invalid editable file path: ${String(path)}`, 'INVALID_PATH');
+    }
+    const data = await this.sendCommand(
+      'read_file',
+      { path },
+      { timeoutMs: this.#fileTransferTimeoutMs() },
+    );
+    const contentBase64 = typeof data?.contentBase64 === 'string' ? data.contentBase64 : '';
+    const bytes = base64ToBytes(contentBase64);
+    return {
+      path: typeof data?.path === 'string' ? data.path : path,
+      sizeBytes: typeof data?.sizeBytes === 'number' ? data.sizeBytes : bytes.length,
+      contentBase64,
+      bytes,
+    };
+  }
+
+  async writeFile(path, content) {
+    if (!isSafeEditablePath(path)) {
+      throw new BleProtocolError(`Invalid editable file path: ${String(path)}`, 'INVALID_PATH');
+    }
+    let rawBytes;
+    if (typeof content === 'string') {
+      rawBytes = textEncoder.encode(content);
+    } else {
+      const view = toUint8Array(content);
+      if (!view) {
+        throw new BleProtocolError('File content must be a UTF-8 string or Uint8Array', 'INVALID_PARAMS');
+      }
+      rawBytes = view;
+    }
+    if (rawBytes.length > MAX_EDITABLE_FILE_BYTES) {
+      throw new BleProtocolError(
+        `File exceeds ${MAX_EDITABLE_FILE_BYTES}-byte maximum`,
+        'FILE_TOO_LARGE',
+      );
+    }
+    const contentBase64 = bytesToBase64(rawBytes);
+    return this.sendCommand(
+      'write_file',
+      { path, contentBase64 },
+      { timeoutMs: this.#fileTransferTimeoutMs() },
+    );
+  }
+
+  async deleteFile(path) {
+    if (typeof path === 'string' && PROTECTED_PATHS.has(path)) {
+      throw new BleProtocolError(`Protected path cannot be deleted: ${path}`, 'PROTECTED_PATH');
+    }
+    if (!isDeletablePath(path)) {
+      throw new BleProtocolError(`Invalid deletable file path: ${String(path)}`, 'INVALID_PATH');
+    }
+    return this.sendCommand('delete_file', { path });
+  }
+
+  async setConfig(config) {
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      throw new BleProtocolError("Parameter 'config' must be an object", 'INVALID_PARAMS');
+    }
+    return this.sendCommand('set_config', { config });
+  }
+
+  async setChunkSize(chunkMaxBytes) {
+    if (
+      !Number.isInteger(chunkMaxBytes) ||
+      chunkMaxBytes < BLE_BASELINE_CHUNK_BYTES ||
+      chunkMaxBytes > BLE_MAX_NEGOTIATED_CHUNK_BYTES
+    ) {
+      throw new BleProtocolError(
+        `chunkMaxBytes must be an integer in [${BLE_BASELINE_CHUNK_BYTES}, ${BLE_MAX_NEGOTIATED_CHUNK_BYTES}]`,
+        'INVALID_PARAMS',
+      );
+    }
+    const data = await this.sendCommand('set_chunk_size', { chunkMaxBytes });
+    const applied = Number(data?.chunkMaxBytes);
+    if (
+      !Number.isInteger(applied) ||
+      applied < BLE_BASELINE_CHUNK_BYTES ||
+      applied > BLE_MAX_NEGOTIATED_CHUNK_BYTES
+    ) {
+      throw new BleProtocolError(
+        `Device returned invalid chunkMaxBytes: ${data?.chunkMaxBytes}`,
+        'INVALID_RESPONSE',
+      );
+    }
+    this.#chunkMaxBytes = applied;
+    return data;
+  }
+
+  async configureNegotiatedChunkSize(statusData, enableLargerFrames = false) {
+    const maxSupported = statusData?.maxSupportedChunkBytes;
+    const canUseLarger =
+      Boolean(enableLargerFrames) &&
+      Boolean(statusData) &&
+      Number.isInteger(maxSupported) &&
+      maxSupported > BLE_BASELINE_CHUNK_BYTES;
+
+    if (!canUseLarger) {
+      if (this.#chunkMaxBytes > BLE_BASELINE_CHUNK_BYTES && this.isConnected()) {
+        try {
+          await this.setChunkSize(BLE_BASELINE_CHUNK_BYTES);
+        } catch {
+          // Best-effort reset on firmware; always force local baseline.
+        }
+      }
+      this.#chunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
+      return { chunkMaxBytes: BLE_BASELINE_CHUNK_BYTES, fallback: true };
+    }
+
+    const target = Math.min(maxSupported, BLE_MAX_NEGOTIATED_CHUNK_BYTES);
+    try {
+      const data = await this.setChunkSize(target);
+      return {
+        chunkMaxBytes: this.#chunkMaxBytes,
+        negotiatedMtu: data.negotiatedMtu,
+        maxSupportedChunkBytes: data.maxSupportedChunkBytes,
+        fallback: false,
+      };
+    } catch (error) {
+      this.#chunkMaxBytes = BLE_BASELINE_CHUNK_BYTES;
+      return {
+        chunkMaxBytes: BLE_BASELINE_CHUNK_BYTES,
+        fallback: true,
+        error,
+      };
+    }
+  }
+
   async submitAction(actionId, params = {}, _options = {}) {
     if (actionId !== 'type_test_label') {
       throw new BleCommandError(
-        `Unsupported action in Milestone 1: ${actionId}`,
+        `Unsupported action in Milestone 2: ${actionId}`,
         'UNSUPPORTED_ACTION',
       );
     }

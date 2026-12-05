@@ -140,7 +140,10 @@ class ProjectArtifactsTest(unittest.TestCase):
 
         for sym in (
             "BLE_BASELINE_CHUNK_BYTES",
+            "BLE_MAX_NEGOTIATED_CHUNK_BYTES",
             "MAX_WIRE_MESSAGE_BYTES_M1",
+            "MAX_WIRE_MESSAGE_BYTES_M2",
+            "MAX_EDITABLE_FILE_BYTES",
             "BLE_REASSEMBLY_TIMEOUT_MS",
             "MAX_TEST_LABEL_BYTES",
         ):
@@ -229,6 +232,13 @@ class ProjectArtifactsTest(unittest.TestCase):
         self.assertIn("fat32", readme_lower)
         for idx in range(1, 10):
             self.assertIn(f"HW-1.{idx}", readme)
+        self.assertIn("Gate 2 Hardware Acceptance Matrix", readme)
+        for idx in range(1, 4):
+            self.assertRegex(
+                readme,
+                rf"HW-2\.{idx}.*PENDING",
+                f"Expected HW-2.{idx} marked PENDING in README.md",
+            )
 
 
 if __name__ == "__main__":

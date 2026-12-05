@@ -285,6 +285,10 @@ void test_vector_exact_wire_limit_ok(void) {
   runFramingRoundTripVector("exact_wire_limit_ok");
 }
 
+void test_vector_multi_chunk_180b_negotiated_m2(void) {
+  runFramingRoundTripVector("multi_chunk_180b_negotiated_m2");
+}
+
 void test_vector_wire_limit_exceeded(void) {
   const JsonObjectConst tc = findFramingCase("wire_limit_exceeded");
   const uint8_t msgId = tc["msgId"].as<uint8_t>();
@@ -1510,6 +1514,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_vector_single_chunk_20b);
   RUN_TEST(test_vector_multi_chunk_20b_escaped_json);
   RUN_TEST(test_vector_exact_wire_limit_ok);
+  RUN_TEST(test_vector_multi_chunk_180b_negotiated_m2);
   RUN_TEST(test_vector_wire_limit_exceeded);
   RUN_TEST(test_vector_missing_chunk_seq_gap);
   RUN_TEST(test_vector_out_of_order_chunk);
