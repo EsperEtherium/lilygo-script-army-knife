@@ -6,6 +6,7 @@
 #include <diskio.h>
 #include <driver/sdmmc_host.h>
 #include <sdmmc_cmd.h>
+#include <tusb.h>
 
 #include <algorithm>
 #include <cstring>
@@ -26,6 +27,27 @@ constexpr const char* kWriteProbePath = "/.ble_edit_probe.tmp";
 constexpr size_t kMaxCatalogEntries = 128;
 constexpr uint16_t kExpectedSectorBytes = 512;
 constexpr uint32_t kMscDrainTimeoutMs = 2000;
+constexpr uint32_t kUsbReenumDisconnectMs = 250;
+
+void notifyHostMediaRemoved() {
+  if (tud_inited()) {
+    // Arduino-ESP32 USBMSC::mediaPresent(false) returns false from
+    // tud_msc_test_unit_ready_cb without setting SCSI sense; signal
+    // NOT READY / MEDIUM NOT PRESENT so Windows cleanly detaches the volume.
+    tud_msc_set_sense(0, SCSI_SENSE_NOT_READY, 0x3A, 0x00);
+  }
+}
+
+void triggerHostUsbReattach() {
+  if (tud_inited()) {
+    // Signal UNIT ATTENTION (medium may have changed) and pulse DWC2 soft
+    // disconnect so Windows/Linux cleanly re-enumerate and flush FAT caches.
+    tud_msc_set_sense(0, SCSI_SENSE_UNIT_ATTENTION, 0x28, 0x00);
+    tud_disconnect();
+    delay(kUsbReenumDisconnectMs);
+    tud_connect();
+  }
+}
 
 bool endsWith(const std::string& text, const char* suffix) {
   const size_t suffixLen = std::strlen(suffix);
@@ -390,6 +412,7 @@ bool StorageManager::enterBleEdit(ModeController& modeCtrl,
   // Block and detach host USB MSC, then drain any in-flight callbacks to 0.
   mscAttached_.store(false, std::memory_order_release);
   msc_.mediaPresent(false);
+  notifyHostMediaRemoved();
 
   if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
     (void)modeCtrl.commitTransition(false);
@@ -475,6 +498,7 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
 
   mscAttached_.store(false, std::memory_order_release);
   msc_.mediaPresent(false);
+  notifyHostMediaRemoved();
 
   if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
     {
@@ -543,8 +567,10 @@ bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
     return false;
   }
 
-  // Publish media presence to host ONLY after RUN mode and sdHealthy_ are live.
+  // Publish media presence to host ONLY after RUN mode and sdHealthy_ are live,
+  // then bounce USB soft-connect so Windows remounts TDONGLE with fresh FAT state.
   msc_.mediaPresent(true);
+  triggerHostUsbReattach();
   return true;
 }
 
@@ -810,6 +836,7 @@ void StorageManager::enterSdFault(const char* statusText) {
   sdHealthy_.store(false, std::memory_order_release);
   mscAttached_.store(false, std::memory_order_release);
   msc_.mediaPresent(false);
+  notifyHostMediaRemoved();
   sdStatusText_ = statusText;
   config_ = defaultAppConfig();
   catalog_.clear();
