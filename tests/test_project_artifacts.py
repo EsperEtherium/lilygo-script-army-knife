@@ -1,0 +1,235 @@
+import json
+import re
+import unittest
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+PWA_DIR = REPO_ROOT / "pwa"
+SD_TEMPLATE_DIR = REPO_ROOT / "sd-template"
+SAK_CONSTANTS_H = REPO_ROOT / "firmware" / "lib" / "sak_core" / "include" / "sak_constants.h"
+
+
+class ProjectArtifactsTest(unittest.TestCase):
+    def test_required_milestone1_files_exist(self) -> None:
+        required_paths = [
+            PWA_DIR / "index.html",
+            PWA_DIR / "styles.css",
+            PWA_DIR / "ble-protocol.js",
+            PWA_DIR / "app.js",
+            PWA_DIR / "manifest.webmanifest",
+            PWA_DIR / "sw.js",
+            PWA_DIR / "icon.svg",
+            REPO_ROOT / "Serve-PWA-Local.cmd",
+            REPO_ROOT / "README.md",
+        ]
+        for path in required_paths:
+            self.assertTrue(path.is_file(), f"Missing required Milestone 1 file: {path}")
+
+    def test_manifest_webmanifest_is_valid_and_icons_exist(self) -> None:
+        manifest_path = PWA_DIR / "manifest.webmanifest"
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(data, dict)
+        self.assertTrue(data.get("name"))
+        self.assertTrue(data.get("short_name"))
+        self.assertIn(data.get("display"), {"standalone", "minimal-ui", "fullscreen"})
+        self.assertTrue(data.get("start_url"))
+
+        icons = data.get("icons")
+        self.assertIsInstance(icons, list)
+        self.assertGreater(len(icons), 0)
+        for icon in icons:
+            src = icon.get("src", "")
+            self.assertTrue(src)
+            rel = src[2:] if src.startswith("./") else src.lstrip("/")
+            self.assertTrue((PWA_DIR / rel).is_file(), f"Manifest icon missing: {src}")
+
+    def test_icon_svg_is_valid_xml(self) -> None:
+        svg_path = PWA_DIR / "icon.svg"
+        root = ET.fromstring(svg_path.read_text(encoding="utf-8"))
+        self.assertTrue(root.tag.endswith("svg"))
+
+    def test_service_worker_precaches_every_pwa_static_file(self) -> None:
+        sw_text = (PWA_DIR / "sw.js").read_text(encoding="utf-8")
+        self.assertRegex(sw_text, r"caches\s*\.\s*open")
+        self.assertRegex(sw_text, r"caches\s*\.\s*match")
+        self.assertIn("addAll", sw_text)
+
+        quoted_assets = set(re.findall(r"""['"](\./[^'"]*)['"]""", sw_text))
+        self.assertIn("./", quoted_assets, "sw.js should pre-cache root './'")
+
+        actual_pwa_files = {
+            f"./{p.name}"
+            for p in PWA_DIR.iterdir()
+            if p.is_file() and p.name != "sw.js"
+        }
+        missing_from_sw = actual_pwa_files - quoted_assets
+        self.assertEqual(
+            missing_from_sw,
+            set(),
+            f"Files in pwa/ missing from sw.js precache list: {sorted(missing_from_sw)}",
+        )
+
+        for asset in quoted_assets:
+            if asset == "./":
+                continue
+            rel = asset[2:]
+            self.assertTrue((PWA_DIR / rel).is_file(), f"sw.js precache references missing file: {asset}")
+
+    def test_index_html_offline_self_contained_and_type_test_label_disclosures(self) -> None:
+        html = (PWA_DIR / "index.html").read_text(encoding="utf-8")
+        app_js = (PWA_DIR / "app.js").read_text(encoding="utf-8")
+        combined_ui = f"{html}\n{app_js}".lower()
+
+        self.assertIn('rel="manifest"', html)
+        self.assertIn('href="./manifest.webmanifest"', html)
+        self.assertIn('type="module"', html)
+        self.assertIn('src="./app.js"', html)
+
+        # Must be zero-CDN / offline safe: no external script or stylesheet URLs
+        self.assertIsNone(
+            re.search(r"""<(?:script|link)\b[^>]*(?:src|href)\s*=\s*['"]https?://""", html, re.IGNORECASE),
+            "pwa/index.html must not reference external http(s) scripts or stylesheets",
+        )
+
+        # Safety disclosures required by Milestone 1 spec
+        self.assertIn("physical button", combined_ui)
+        self.assertIn("will not press enter", combined_ui)
+        self.assertIn("hid reports sent", combined_ui)
+        self.assertIn("cannot stop a script already running", combined_ui)
+
+    def test_no_standalone_uac_command_or_remote_alt_y_button_in_pwa(self) -> None:
+        self.assertTrue(PWA_DIR.is_dir(), "pwa/ directory must exist")
+        pwa_files = [p for p in sorted(PWA_DIR.rglob("*")) if p.is_file()]
+        self.assertGreater(len(pwa_files), 0, "pwa/ directory must not be empty")
+        forbidden_patterns = [
+            re.compile(r"send_uac_yes", re.IGNORECASE),
+            re.compile(r"send\s+alt\+y", re.IGNORECASE),
+            re.compile(r"alt\+y", re.IGNORECASE),
+        ]
+        for path in pwa_files:
+            text = path.read_text(encoding="utf-8")
+            for pattern in forbidden_patterns:
+                self.assertIsNone(
+                    pattern.search(text),
+                    f"Forbidden UAC reference {pattern.pattern!r} found in {path}",
+                )
+
+    def test_ble_constants_parity_between_firmware_and_js(self) -> None:
+        cpp_text = SAK_CONSTANTS_H.read_text(encoding="utf-8")
+        js_text = (PWA_DIR / "ble-protocol.js").read_text(encoding="utf-8")
+
+        def extract_cpp_str(symbol: str) -> str:
+            m = re.search(rf'\b{symbol}\s*=\s*"([^"]+)"', cpp_text)
+            self.assertIsNotNone(m, f"Missing {symbol} in sak_constants.h")
+            return m.group(1)
+
+        def extract_cpp_int(symbol: str) -> int:
+            m = re.search(rf'\b{symbol}\s*=\s*(\d+)\s*;', cpp_text)
+            self.assertIsNotNone(m, f"Missing {symbol} in sak_constants.h")
+            return int(m.group(1))
+
+        service_uuid = extract_cpp_str("BLE_SERVICE_UUID")
+        tx_uuid = extract_cpp_str("BLE_CHAR_TX_UUID")
+        rx_uuid = extract_cpp_str("BLE_CHAR_RX_UUID")
+
+        self.assertIn(service_uuid, js_text)
+        self.assertIn(tx_uuid, js_text)
+        self.assertIn(rx_uuid, js_text)
+
+        for sym in (
+            "BLE_BASELINE_CHUNK_BYTES",
+            "MAX_WIRE_MESSAGE_BYTES_M1",
+            "BLE_REASSEMBLY_TIMEOUT_MS",
+            "MAX_TEST_LABEL_BYTES",
+        ):
+            val = extract_cpp_int(sym)
+            m = re.search(rf"\bexport\s+const\s+{sym}\s*=\s*{val}\b", js_text)
+            self.assertIsNotNone(m, f"Expected export const {sym} = {val} in pwa/ble-protocol.js")
+
+    def test_sd_template_json_schemas(self) -> None:
+        marker_path = SD_TEMPLATE_DIR / ".scriptknife-media.json"
+        marker = json.loads(marker_path.read_text(encoding="utf-8"))
+        self.assertEqual(marker, {"marker": "lilygo-script-army-knife", "schema": 1})
+
+        cfg_path = SD_TEMPLATE_DIR / "config.example.json"
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(cfg.keys()),
+            {
+                "deviceName",
+                "volumeLabel",
+                "keyDelayMs",
+                "shellDelayMs",
+                "uacDelayMs",
+                "cmdReadyDelayMs",
+                "lineDelayMs",
+                "requireConfirmTap",
+            },
+        )
+        self.assertIsInstance(cfg["deviceName"], str)
+        self.assertTrue(cfg["deviceName"].strip())
+        self.assertEqual(cfg["volumeLabel"], "TDONGLE")
+        self.assertGreaterEqual(cfg["keyDelayMs"], 2)
+        self.assertLessEqual(cfg["keyDelayMs"], 100)
+        self.assertGreaterEqual(cfg["shellDelayMs"], 100)
+        self.assertLessEqual(cfg["shellDelayMs"], 5000)
+        self.assertGreaterEqual(cfg["uacDelayMs"], 500)
+        self.assertLessEqual(cfg["uacDelayMs"], 10000)
+        self.assertGreaterEqual(cfg["cmdReadyDelayMs"], 100)
+        self.assertLessEqual(cfg["cmdReadyDelayMs"], 10000)
+        self.assertGreaterEqual(cfg["lineDelayMs"], 0)
+        self.assertLessEqual(cfg["lineDelayMs"], 500)
+        self.assertIs(cfg["requireConfirmTap"], True)
+
+        sidecar_path = SD_TEMPLATE_DIR / "scripts" / "sample-readme.json"
+        script_path = SD_TEMPLATE_DIR / "scripts" / "sample-readme.txt"
+        self.assertTrue(script_path.is_file())
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(sidecar.keys()),
+            {
+                "name",
+                "description",
+                "os",
+                "mode",
+                "openShell",
+                "admin",
+                "autoApproveUac",
+                "keepOpen",
+                "confirmButton",
+                "params",
+            },
+        )
+        self.assertIn(sidecar["os"], {"windows", "linux", "any"})
+        self.assertIn(sidecar["mode"], {"drive", "hid_raw", "hid_b64"})
+        self.assertIn(sidecar["openShell"], {"run_dialog", "terminal_shortcut", "active_window"})
+        self.assertIs(sidecar["admin"], False)
+        self.assertIs(sidecar["autoApproveUac"], False)
+        self.assertIs(sidecar["confirmButton"], True)
+        self.assertIsInstance(sidecar["params"], list)
+
+    def test_serve_script_and_readme_sections(self) -> None:
+        serve_cmd = (REPO_ROOT / "Serve-PWA-Local.cmd").read_text(encoding="utf-8")
+        self.assertIn("http.server", serve_cmd)
+        self.assertIn("8080", serve_cmd)
+        self.assertIn("pwa", serve_cmd)
+        self.assertIn("localhost", serve_cmd.lower())
+
+        readme = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+        readme_lower = readme.lower()
+        self.assertIn("android", readme_lower)
+        self.assertIn("https", readme_lower)
+        self.assertIn("airplane mode", readme_lower)
+        self.assertIn("serve-pwa-local.cmd", readme_lower)
+        self.assertIn("http://localhost:8080", readme_lower)
+        self.assertIn("flash-tdongles3.cmd", readme_lower)
+        self.assertIn("tdongle", readme_lower)
+        self.assertIn("fat32", readme_lower)
+        for idx in range(1, 10):
+            self.assertIn(f"HW-1.{idx}", readme)
+
+
+if __name__ == "__main__":
+    unittest.main()

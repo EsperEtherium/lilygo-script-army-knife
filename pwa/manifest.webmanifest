@@ -1,0 +1,18 @@
+{
+  "name": "LilyGO Script Army Knife",
+  "short_name": "ScriptKnife",
+  "description": "Offline Web Bluetooth controller for LILYGO T-Dongle-S3",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0b1117",
+  "theme_color": "#0b1117",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

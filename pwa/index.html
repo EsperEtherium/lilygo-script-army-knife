@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#0b1117" />
+    <meta
+      name="description"
+      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 1)"
+    />
+    <title>LilyGO Script Army Knife</title>
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./styles.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="header-top">
+        <div class="brand">
+          <img class="brand-icon" src="./icon.svg" alt="ScriptKnife icon" width="32" height="32" />
+          <div>
+            <h1>ScriptKnife</h1>
+            <p class="subtitle">LILYGO T-Dongle-S3 • Milestone 1 (20B BLE Baseline)</p>
+          </div>
+        </div>
+        <div class="header-badges">
+          <span id="sw-status" class="badge badge-muted">Offline Cache: Checking...</span>
+          <span id="ble-status-badge" class="badge badge-muted">Disconnected</span>
+          <span id="mode-badge" class="badge badge-muted">Mode: --</span>
+        </div>
+      </div>
+
+      <div id="compat-notice" class="banner banner-warn" hidden></div>
+      <div id="sd-banner" class="banner" hidden></div>
+
+      <div class="toolbar">
+        <button id="connect-btn" type="button" class="btn btn-primary">Connect Dongle</button>
+        <button id="disconnect-btn" type="button" class="btn btn-secondary" disabled>Disconnect</button>
+        <button id="refresh-btn" type="button" class="btn btn-secondary" disabled>Refresh</button>
+        <button id="stop-btn" type="button" class="btn btn-danger" disabled>STOP</button>
+      </div>
+    </header>
+
+    <main class="grid">
+      <section id="run-card" class="card card-wide" data-stage="idle">
+        <div class="card-header">
+          <h2>Active Run &amp; Physical Confirmation</h2>
+          <span id="run-stage-badge" class="badge badge-muted">Idle</span>
+        </div>
+        <p id="run-meta" class="muted">Connect to a paired ScriptKnife dongle to start.</p>
+        <div class="progress-row" aria-label="Execution progress">
+          <div class="progress-track">
+            <div id="run-progress-bar" class="progress-fill" style="width: 0%"></div>
+          </div>
+          <span id="run-progress-text" class="progress-text">0%</span>
+        </div>
+        <p id="run-detail" class="run-detail">Waiting for action.</p>
+        <p id="run-outcome-note" class="callout callout-ok" hidden></p>
+        <p class="safety-note">
+          <strong>STOP semantics:</strong> STOP cancels further keystrokes from the dongle only (it
+          cannot stop a script already running on the host). BLE disconnect also cancels any active
+          or awaiting action and never replays on reconnect.
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Test Label Smoke Action</h2>
+          <span class="chip">type_test_label</span>
+        </div>
+        <p class="callout callout-info">
+          Requires a fresh physical button press on the dongle; will NOT press Enter.
+        </p>
+        <form id="test-label-form" class="stack" novalidate>
+          <label for="test-label-input" class="field-label">
+            Single-line printable ASCII label (1–64 bytes)
+          </label>
+          <input
+            id="test-label-input"
+            name="label"
+            type="text"
+            maxlength="64"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="Hello-Dongle-01"
+            required
+          />
+          <div class="field-meta">
+            <span id="label-counter" class="muted">0 / 64 ASCII bytes</span>
+          </div>
+          <p id="label-error" class="field-error" hidden></p>
+          <button id="submit-label-btn" type="submit" class="btn btn-primary" disabled>
+            Queue Test Label (Confirm on Dongle)
+          </button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>MicroSD Catalog (Read-Only)</h2>
+          <span id="catalog-count" class="chip">0</span>
+        </div>
+        <p id="catalog-empty" class="muted">
+          Connect to view read-only scripts on the microSD card.
+        </p>
+        <ul id="catalog-list" class="catalog-list"></ul>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Dongle Info &amp; Button Guide</h2>
+        </div>
+        <dl class="kv-grid">
+          <dt>BLE Name</dt>
+          <dd id="info-ble-name">--</dd>
+          <dt>Baseline Chunk</dt>
+          <dd id="info-chunk-size">20 B</dd>
+          <dt>Wire Limit (M1)</dt>
+          <dd id="info-wire-limit">4096 B</dd>
+          <dt>Volume Label</dt>
+          <dd id="info-volume-label">--</dd>
+          <dt>Key Delay</dt>
+          <dd id="info-key-delay">--</dd>
+          <dt>Physical Confirm</dt>
+          <dd id="info-confirm-tap">--</dd>
+        </dl>
+        <p class="muted small">
+          <strong>GPIO0 Button:</strong> Short press (&lt;1s) cycles LCD page • Hold 2.5–4.5s opens
+          60s pairing window with 6-digit passkey • Hold &ge;8s clears all BLE bonds.
+        </p>
+      </section>
+
+      <section class="card card-wide">
+        <div class="card-header">
+          <h2>Session Event Log</h2>
+          <button id="clear-log-btn" type="button" class="btn btn-small btn-secondary">Clear</button>
+        </div>
+        <ul id="event-log" class="log-list"></ul>
+      </section>
+    </main>
+  </body>
+</html>
