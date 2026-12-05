@@ -1412,3 +1412,44 @@ test('Disconnect during run_catalog_script rejects in-flight command and NEVER r
 
   await client.disconnect();
 });
+
+test('setConfirmTap sends set_confirm_tap command and validates boolean input', async () => {
+  const received = [];
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      received.push(msg);
+      if (msg.cmd === 'set_confirm_tap') {
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              requireConfirmTap: Boolean(msg.params.requireConfirmTap),
+              persisted: false,
+            },
+          },
+          { msgId: 96 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+
+  await assert.rejects(
+    () => client.setConfirmTap('no'),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  assert.equal(received.length, 0);
+
+  const offRes = await client.setConfirmTap(false);
+  assert.equal(offRes.requireConfirmTap, false);
+  assert.deepEqual(received[0].params, { requireConfirmTap: false });
+
+  const onRes = await client.setConfirmTap(true);
+  assert.equal(onRes.requireConfirmTap, true);
+  assert.deepEqual(received[1].params, { requireConfirmTap: true });
+
+  await client.disconnect();
+});

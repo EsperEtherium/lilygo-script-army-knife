@@ -50,6 +50,8 @@ const els = {
   runAutoUacHeading: document.getElementById('run-auto-uac-heading'),
   runApprovalNote: document.getElementById('run-approval-note'),
   runOutcomeNote: document.getElementById('run-outcome-note'),
+  liveConfirmTapToggle: document.getElementById('live-confirm-tap-toggle'),
+  liveConfirmTapHint: document.getElementById('live-confirm-tap-hint'),
 
   runnerCard: document.getElementById('script-runner-card'),
   runnerEmpty: document.getElementById('runner-empty'),
@@ -143,6 +145,7 @@ const state = {
   modeChanging: false,
   editBusy: false,
   mtuChanging: false,
+  confirmTapChanging: false,
   largerFramesEnabled: false,
   deviceName: '',
   status: null,
@@ -324,6 +327,18 @@ function renderConnectionAndStatus() {
     state.connected && !state.submitting && !active && !inBleEdit && !state.modeChanging;
   els.submitLabelBtn.disabled = !canQueueHid;
   els.submitQuickTypeBtn.disabled = !canQueueHid;
+
+  const confirmTapVal =
+    state.status?.requireConfirmTap ??
+    state.config?.requireConfirmTap ??
+    true;
+  els.liveConfirmTapToggle.checked = Boolean(confirmTapVal);
+  els.liveConfirmTapToggle.disabled =
+    !state.connected ||
+    active ||
+    state.submitting ||
+    state.modeChanging ||
+    state.confirmTapChanging;
 
   // SD Health Banner
   if (!state.connected || !state.status) {
@@ -861,9 +876,11 @@ function renderDeviceInfo() {
   els.infoVolumeLabel.textContent = state.config?.volumeLabel || '--';
   els.infoKeyDelay.textContent =
     state.config?.keyDelayMs !== undefined ? `${state.config.keyDelayMs} ms` : '--';
+  const effectiveConfirmTap =
+    state.status?.requireConfirmTap ?? state.config?.requireConfirmTap;
   els.infoConfirmTap.textContent =
-    state.config?.requireConfirmTap !== undefined
-      ? (state.config.requireConfirmTap ? 'Required' : 'Bypassed')
+    effectiveConfirmTap !== undefined
+      ? (effectiveConfirmTap ? 'Required' : 'Bypassed')
       : '--';
 
   const canNegotiateLarger =
@@ -1198,17 +1215,26 @@ async function handleSubmitLabel(event) {
     if (isStaleSession(epoch)) {
       return;
     }
+    const initialStage = res.stage || 'awaiting_button';
+    const awaitingConfirm = initialStage === 'awaiting_button';
     state.activeRun = {
       runId: res.runId,
       actionId: res.actionId,
       label: 'type_test_label',
-      stage: res.stage || 'awaiting_button',
+      stage: initialStage,
       percent: 0,
       includesAutoUac: false,
       approvalKeystrokeSent: false,
-      detail: 'Awaiting physical button confirmation',
+      detail: awaitingConfirm
+        ? 'Awaiting physical button confirmation'
+        : 'Typing HID keystrokes...',
     };
-    addLog(`Submitted type_test_label (run ${res.runId}); press GPIO0 on dongle to confirm.`, 'info');
+    addLog(
+      awaitingConfirm
+        ? `Submitted type_test_label (run ${res.runId}); press GPIO0 on dongle to confirm.`
+        : `Started type_test_label immediately (run ${res.runId}, physical button bypassed).`,
+      'info',
+    );
   } catch (err) {
     if (isStaleSession(epoch)) {
       return;
@@ -1935,6 +1961,50 @@ els.saveFileBtn.addEventListener('click', handleSaveFile);
 els.deleteFileBtn.addEventListener('click', handleDeleteFile);
 els.configForm.addEventListener('submit', handleSaveConfig);
 els.largerFramesToggle.addEventListener('change', handleLargerFramesToggle);
+els.liveConfirmTapToggle.addEventListener('change', async () => {
+  if (!bleClient.isConnected() || state.confirmTapChanging || isRunActive(state.activeRun)) {
+    renderConnectionAndStatus();
+    return;
+  }
+  const desired = Boolean(els.liveConfirmTapToggle.checked);
+  const epoch = state.sessionEpoch;
+  state.confirmTapChanging = true;
+  renderConnectionAndStatus();
+
+  try {
+    const res = await bleClient.setConfirmTap(desired);
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    const applied = Boolean(res.requireConfirmTap);
+    if (state.status) {
+      state.status.requireConfirmTap = applied;
+    }
+    if (state.config) {
+      state.config.requireConfirmTap = applied;
+    }
+    els.cfgConfirmTap.checked = applied;
+    addLog(
+      applied
+        ? 'Physical GPIO0 button confirmation ENABLED.'
+        : `Physical GPIO0 button confirmation DISABLED for this session${
+            res.persisted ? ' (and saved to /config.json)' : ' (save in BLE_EDIT Config Editor to persist across reboots)'
+          }.`,
+      applied ? 'info' : 'warn',
+    );
+  } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    addLog(`Failed to update physical button confirmation setting: ${err.message}`, 'error');
+  } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.confirmTapChanging = false;
+    renderAll();
+  }
+});
 
 els.clearLogBtn.addEventListener('click', () => {
   state.logs = [];

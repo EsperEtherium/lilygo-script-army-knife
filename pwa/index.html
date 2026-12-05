@@ -68,6 +68,19 @@
         </div>
         <p id="run-approval-note" class="callout callout-warn" hidden></p>
         <p id="run-outcome-note" class="callout callout-ok" hidden></p>
+
+        <div class="checkbox-block">
+          <label class="checkbox-row">
+            <input id="live-confirm-tap-toggle" type="checkbox" checked disabled />
+            <span>Require physical GPIO0 button press before typing</span>
+          </label>
+          <p id="live-confirm-tap-hint" class="small muted">
+            Enabled by default. Uncheck while connected to run normal scripts, Quick Type, and Test
+            Label without pressing GPIO0 on the dongle (opt-in automatic UAC scripts still require a
+            physical button press; save in BLE_EDIT Config Editor to persist across reboots).
+          </p>
+        </div>
+
         <p class="safety-note">
           <strong>STOP semantics:</strong> STOP cancels further keystrokes from the dongle only (it
           cannot stop a script already running on the host). BLE disconnect also cancels any active

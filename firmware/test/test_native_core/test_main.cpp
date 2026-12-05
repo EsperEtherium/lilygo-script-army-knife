@@ -1588,12 +1588,13 @@ void test_command_builder_win_ps1_marker_and_no_bypass(void) {
   TEST_ASSERT_TRUE(built.appendEnter);
   TEST_ASSERT_FALSE(built.allowMultiline);
 
-  const std::string prefix = "powershell -NoLogo -NoProfile -NoExit -EncodedCommand ";
+  const std::string prefix = "cls & powershell -NoLogo -NoProfile -NoExit -EncodedCommand ";
   TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(built.payloadToType.find(prefix)));
   const std::string b64 = built.payloadToType.substr(prefix.size());
   const std::string decodedPs = decodeUtf16LeBase64Ascii(b64);
 
-  // Must check both volume label and .scriptknife-media.json marker + exact single match.
+  // Must clear console and check both volume label and .scriptknife-media.json marker + exact single match.
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(decodedPs.find("Clear-Host; ")));
   TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find("TDONGLE"));
   TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find(".scriptknife-media.json"));
   TEST_ASSERT_NOT_EQUAL(std::string::npos, decodedPs.find("lilygo-script-army-knife"));
@@ -1767,6 +1768,7 @@ void test_command_builder_win_bat_rejects_metacharacters(void) {
 
   TEST_ASSERT_TRUE(built.windowsTwoStageCmd);
   TEST_ASSERT_FALSE(built.autoApproveUac);
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(built.payloadToType.find("cls & ")));
   TEST_ASSERT_NOT_EQUAL(std::string::npos,
                         built.payloadToType.find(R"(set "OUT_DIR=C:\Temp\diag_01" & )"));
   TEST_ASSERT_NOT_EQUAL(std::string::npos,
@@ -2045,8 +2047,8 @@ void test_opt_in_auto_uac_flow_single_attempt_and_separate_reporting(void) {
   TEST_ASSERT_EQUAL_UINT8('y', sink.combos[2].key);
   TEST_ASSERT_EQUAL_UINT32(1, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
 
-  // Typed stream begins with "cmd" followed by powershell -NoLogo -NoProfile ...
-  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(sink.typed.find("cmdpowershell -NoLogo -NoProfile ")));
+  // Typed stream begins with "cmd" followed by cls & powershell -NoLogo -NoProfile ...
+  TEST_ASSERT_EQUAL_UINT32(0, static_cast<uint32_t>(sink.typed.find("cmdcls & powershell -NoLogo -NoProfile ")));
   TEST_ASSERT_EQUAL_UINT32(1, sink.enterCount);
   TEST_ASSERT_FALSE(dispatcher.hasActiveRun());
 }
@@ -2239,6 +2241,46 @@ void test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group(void)
   TEST_ASSERT_EQUAL_UINT32(0, countCombos(sink, SAK_KEY_LEFT_ALT, 0, 'y'));
 }
 
+void test_disable_physical_confirm_tap_bypasses_button_for_normal_actions(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.requireConfirmTap = false;
+  cfg.keyDelayMs = 2;
+  cfg.shellDelayMs = 100;
+  cfg.cmdReadyDelayMs = 100;
+  ActionDispatcher dispatcher(executor, cfg, 99);
+
+  std::string runId;
+  std::string err;
+  ActionEvent ev{};
+
+  // 1. type_test_label starts Typing immediately without AwaitingButton when requireConfirmTap=false.
+  TEST_ASSERT_TRUE(
+      dispatcher.submitAction(makeTestLabelRequest("No-Button-Label", 1), 1000, false, runId, err));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Typing),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  for (uint32_t t = 1000; t <= 1500; t += 2) {
+    if (dispatcher.tick(t, ev) && ev.stage == ActionStage::HidReportsSent) {
+      break;
+    }
+  }
+  TEST_ASSERT_EQUAL_STRING("No-Button-Label", sink.typed.c_str());
+
+  // 2. Catalog script with entry.confirmButton == true ALSO starts immediately when requireConfirmTap=false.
+  sink.typed.clear();
+  ScriptEntry diagEntry = makeDefaultScriptEntry("win-net-diag.ps1", 512);
+  diagEntry.confirmButton = true;  // Default sidecar value!
+  ActionRequest catReq{};
+  catReq.actionId = "run_catalog_script";
+  catReq.sessionId = 1;
+  catReq.appendEnter = true;
+  TEST_ASSERT_TRUE_MESSAGE(
+      dispatcher.submitCatalogScript(diagEntry, "", catReq, 2000, false, runId, err), err.c_str());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::DeliveringShell),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -2281,5 +2323,6 @@ int main(int argc, char** argv) {
   RUN_TEST(test_opt_in_auto_uac_flow_single_attempt_and_separate_reporting);
   RUN_TEST(test_opt_in_auto_uac_abort_and_disconnect_cancels_unsent_alt_y);
   RUN_TEST(test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group);
+  RUN_TEST(test_disable_physical_confirm_tap_bypasses_button_for_normal_actions);
   return UNITY_END();
 }

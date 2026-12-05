@@ -427,7 +427,7 @@ bool buildExecutionCommand(const ScriptEntry& entry,
     }
 
     if (ext == ".ps1") {
-      std::string psScript = buildPsDriveLocatorPrefix(cfg.volumeLabel);
+      std::string psScript = "Clear-Host; " + buildPsDriveLocatorPrefix(cfg.volumeLabel);
       psScript += "& (Join-Path $m[0].RootDirectory.FullName 'scripts\\";
       psScript += entry.filename;
       psScript += "')";
@@ -451,7 +451,7 @@ bool buildExecutionCommand(const ScriptEntry& entry,
         psScript += "'";
       }
 
-      std::string cmd = "powershell -NoLogo -NoProfile ";
+      std::string cmd = "cls & powershell -NoLogo -NoProfile ";
       if (entry.keepOpen) {
         cmd += "-NoExit ";
       }
@@ -493,7 +493,8 @@ bool buildExecutionCommand(const ScriptEntry& entry,
       psLocator += "Write-Output $m[0].RootDirectory.FullName";
       const std::string locatorB64 = encodeUtf16LeBase64(psLocator);
 
-      std::string cmd = envPrefix;
+      std::string cmd = "cls & ";
+      cmd += envPrefix;
       cmd += "for /f \"usebackq delims=\" %D in (`powershell -NoLogo -NoProfile -EncodedCommand \"";
       cmd += locatorB64;
       cmd += "\"`) do @if exist \"%Dscripts\\";

@@ -832,6 +832,10 @@ bool StorageManager::saveConfigAtomic(const AppConfig& cfg,
   return writeFileAtomic(kConfigPath, json, outErrCode, outErrMsg);
 }
 
+void StorageManager::setRequireConfirmTapRuntime(bool enabled) {
+  config_.requireConfirmTap = enabled;
+}
+
 void StorageManager::enterSdFault(const char* statusText) {
   sdHealthy_.store(false, std::memory_order_release);
   mscAttached_.store(false, std::memory_order_release);

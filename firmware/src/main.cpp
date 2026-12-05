@@ -185,6 +185,7 @@ std::string handleGetStatus(uint32_t cmdId) {
   data["negotiatedMtu"] = gBleService.negotiatedMtu();
   data["maxSupportedChunkBytes"] = gBleService.maxSupportedChunkBytes();
   data["editable"] = (mode == DeviceMode::BleEdit);
+  data["requireConfirmTap"] = gStorageManager.config().requireConfirmTap;
   data["scriptCount"] = gStorageManager.catalog().size();
 
   if (gDispatcher && gDispatcher->hasActiveRun()) {
@@ -562,6 +563,47 @@ std::string handleSetChunkSize(uint32_t cmdId, JsonObjectConst reqObj) {
   return out;
 }
 
+std::string handleSetConfirmTap(uint32_t cmdId, JsonObjectConst reqObj) {
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (gDispatcher && gDispatcher->hasActiveRun()) {
+    return makeErrorResponseJson(
+        cmdId, "BUSY", "Cannot change confirmation requirement while an action is active");
+  }
+
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const JsonVariantConst valVar = paramsObj["requireConfirmTap"];
+  if (!valVar.is<bool>()) {
+    return makeErrorResponseJson(
+        cmdId, "INVALID_PARAMS", "Missing boolean 'requireConfirmTap'");
+  }
+  const bool enabled = valVar.as<bool>();
+
+  gStorageManager.setRequireConfirmTapRuntime(enabled);
+  if (gDispatcher) {
+    gDispatcher->updateConfig(gStorageManager.config());
+  }
+
+  bool persisted = false;
+  if (curState == DeviceMode::BleEdit && gStorageManager.sdHealthy()) {
+    std::string errCode;
+    std::string errMsg;
+    persisted = gStorageManager.saveConfigAtomic(gStorageManager.config(), errCode, errMsg);
+  }
+
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["requireConfirmTap"] = gStorageManager.config().requireConfirmTap;
+  data["persisted"] = persisted;
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
 std::string handleSubmitAction(uint32_t cmdId,
                                uint32_t sessionId,
                                JsonObjectConst reqObj,
@@ -826,6 +868,8 @@ void handleBleCommand(uint32_t sessionId, const std::string& rawJson) {
     gBleService.queueResponseJson(handleSetConfig(cmdId, reqObj));
   } else if (cmd == "set_chunk_size") {
     gBleService.queueResponseJson(handleSetChunkSize(cmdId, reqObj));
+  } else if (cmd == "set_confirm_tap") {
+    gBleService.queueResponseJson(handleSetConfirmTap(cmdId, reqObj));
   } else {
     gBleService.queueResponseJson(makeErrorResponseJson(
         cmdId, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));

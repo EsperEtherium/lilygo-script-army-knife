@@ -165,7 +165,7 @@ class ProjectArtifactsTest(unittest.TestCase):
         self.assertIn("HID reports sent", combined)
         self.assertIn("cannot identify the UAC", combined)
         self.assertIn("Milestone 3", html)
-        self.assertIn("scriptknife-pwa-m3-v1", sw_js)
+        self.assertRegex(sw_js, r"scriptknife-pwa-m3-v\d+")
 
         # Ensure zero innerHTML usage in app.js
         self.assertNotIn("innerHTML", app_js)

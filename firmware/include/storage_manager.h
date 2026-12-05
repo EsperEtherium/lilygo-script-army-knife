@@ -50,6 +50,8 @@ class StorageManager {
                         std::string& outErrCode,
                         std::string& outErrMsg);
 
+  void setRequireConfirmTapRuntime(bool enabled);
+
   bool sdHealthy() const { return sdHealthy_.load(std::memory_order_acquire); }
   const std::string& sdStatusText() const { return sdStatusText_; }
   const AppConfig& config() const { return config_; }

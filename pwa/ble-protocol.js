@@ -1338,4 +1338,13 @@ export class ScriptKnifeBleClient {
       allowMultiline,
     });
   }
+
+  setConfirmTap(requireConfirmTap) {
+    if (typeof requireConfirmTap !== 'boolean') {
+      return Promise.reject(
+        new BleProtocolError("Field 'requireConfirmTap' must be a boolean", 'INVALID_PARAMS'),
+      );
+    }
+    return this.sendCommand('set_confirm_tap', { requireConfirmTap });
+  }
 }

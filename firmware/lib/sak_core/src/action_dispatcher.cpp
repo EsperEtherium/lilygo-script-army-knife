@@ -313,8 +313,9 @@ bool ActionDispatcher::submitAction(const ActionRequest& req,
     built.appendEnter = false;
     built.allowMultiline = false;
 
+    const bool needConfirm = cfg_.requireConfirmTap;
     return beginBuiltCommandRun(
-        req, std::move(built), label, true, nowMs, buttonCurrentlyHeld, outRunId, outErr);
+        req, std::move(built), label, needConfirm, nowMs, buttonCurrentlyHeld, outRunId, outErr);
   }
 
   if (req.actionId == "quick_type") {
@@ -388,8 +389,9 @@ bool ActionDispatcher::submitCatalogScript(const ScriptEntry& entry,
     return false;
   }
 
-  // Whenever autoApproveUac is true, physical button confirmation is UNCONDITIONALLY required.
-  const bool needConfirm = built.autoApproveUac || entry.confirmButton || cfg_.requireConfirmTap;
+  // Whenever autoApproveUac is true, physical button confirmation is UNCONDITIONALLY required;
+  // otherwise cfg_.requireConfirmTap acts as the operator's global master switch.
+  const bool needConfirm = built.autoApproveUac || (cfg_.requireConfirmTap && entry.confirmButton);
   const std::string preview = entry.name.empty() ? entry.filename : entry.name;
 
   return beginBuiltCommandRun(
