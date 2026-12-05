@@ -1,0 +1,12 @@
+{
+  "name": "sak_core",
+  "version": "0.1.0",
+  "description": "Hardware-independent pure C++ core library for LilyGO Script Army Knife",
+  "build": {
+    "includeDir": "include",
+    "srcDir": "src"
+  },
+  "dependencies": {
+    "bblanchon/ArduinoJson": "^7.1.0"
+  }
+}
