@@ -9,6 +9,7 @@ import {
   BLE_UUIDS,
   FrameDecoder,
   MAX_EDITABLE_FILE_BYTES,
+  MAX_QUICK_TYPE_BYTES,
   MAX_TEST_LABEL_BYTES,
   MAX_WIRE_MESSAGE_BYTES_M1,
   MAX_WIRE_MESSAGE_BYTES_M2,
@@ -21,6 +22,7 @@ import {
   isSafeEditablePath,
   isSafeScriptFilename,
   utf8ToBase64,
+  validateQuickTypeText,
   validateTestLabel,
 } from '../../pwa/ble-protocol.js';
 
@@ -280,6 +282,8 @@ test('BLE UUIDs and Milestone 1/2 constants match sak_constants.h', () => {
   assert.equal(MAX_EDITABLE_FILE_BYTES, 12288);
   assert.equal(BLE_REASSEMBLY_TIMEOUT_MS, extractCppInt('BLE_REASSEMBLY_TIMEOUT_MS'));
   assert.equal(BLE_REASSEMBLY_TIMEOUT_MS, 5000);
+  assert.equal(MAX_QUICK_TYPE_BYTES, extractCppInt('MAX_QUICK_TYPE_BYTES'));
+  assert.equal(MAX_QUICK_TYPE_BYTES, 4096);
   assert.equal(MAX_TEST_LABEL_BYTES, extractCppInt('MAX_TEST_LABEL_BYTES'));
   assert.equal(MAX_TEST_LABEL_BYTES, 64);
 });
@@ -1118,6 +1122,292 @@ test('readFile rejects responses missing string contentBase64 with INVALID_RESPO
   await assert.rejects(
     () => client.readFile('/scripts/test.txt'),
     (err) => err instanceof Error && err.code === 'INVALID_RESPONSE',
+  );
+
+  await client.disconnect();
+});
+
+test('validateQuickTypeText enforces single-line/multiline ASCII bounds and trailing newline stripping', () => {
+  // Single-line valid cases
+  assert.deepEqual(validateQuickTypeText('Hello world', false), {
+    valid: true,
+    normalized: 'Hello world',
+  });
+  assert.equal(validateQuickTypeText('A'.repeat(MAX_QUICK_TYPE_BYTES), false).valid, true);
+
+  // Single-line rejections
+  assert.equal(validateQuickTypeText('', false).valid, false);
+  assert.equal(validateQuickTypeText('line1\nline2', false).valid, false);
+  assert.equal(validateQuickTypeText('line1\rline2', false).valid, false);
+  assert.equal(validateQuickTypeText('line1\r\nline2', false).valid, false);
+  assert.equal(validateQuickTypeText('bad\0nul', false).valid, false);
+  assert.equal(validateQuickTypeText('bad\x1fctrl', false).valid, false);
+  assert.equal(validateQuickTypeText('bad\x7fdel', false).valid, false);
+  assert.equal(validateQuickTypeText('café', false).valid, false);
+  assert.equal(validateQuickTypeText('A'.repeat(MAX_QUICK_TYPE_BYTES + 1), false).valid, false);
+
+  // Multiline valid cases (normalizes CRLF/CR to LF and strips trailing newlines)
+  assert.deepEqual(validateQuickTypeText('line1\r\nline2\rline3\n\n', true), {
+    valid: true,
+    normalized: 'line1\nline2\nline3',
+  });
+  assert.equal(validateQuickTypeText('B'.repeat(MAX_QUICK_TYPE_BYTES), true).valid, true);
+
+  // Multiline rejections (trailing newlines only, NUL, non-ASCII, > 4096 bytes)
+  assert.equal(validateQuickTypeText('\n', true).valid, false);
+  assert.equal(validateQuickTypeText('\r\n\r\n\n', true).valid, false);
+  assert.equal(validateQuickTypeText('ok\0bad', true).valid, false);
+  assert.equal(validateQuickTypeText('ok\n\tbad', true).valid, false);
+  assert.equal(validateQuickTypeText('ok\ncafé', true).valid, false);
+  assert.equal(validateQuickTypeText('B'.repeat(MAX_QUICK_TYPE_BYTES + 1), true).valid, false);
+});
+
+test('submitCatalogScript sends exact Milestone 3a payload and surfaces approval_keystroke_sent separately from hid_reports_sent', async () => {
+  const receivedCommands = [];
+  const receivedEvents = [];
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      receivedCommands.push(msg);
+      if (msg.cmd === 'submit_action' && msg.params.actionId === 'run_catalog_script') {
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              runId: '99-1',
+              actionId: 'run_catalog_script',
+              stage: 'awaiting_button',
+              includesAutoUac: true,
+            },
+          },
+          { msgId: 80 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({
+    bluetooth: env.createBluetooth(),
+    onEvent: (evt) => receivedEvents.push(evt),
+  });
+  await client.connect();
+
+  // Client-side validation rejects unsafe filenames, non-string param values, and send_uac_yes with zero BLE writes.
+  await assert.rejects(
+    () => client.submitCatalogScript({ filename: '../evil.ps1' }),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  await assert.rejects(
+    () =>
+      client.submitCatalogScript({
+        filename: 'win-net-diag.ps1',
+        params: { InterfaceAlias: 123 },
+      }),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  await assert.rejects(
+    () => client.submitAction('send_uac_yes', {}),
+    (err) => err instanceof Error && err.code === 'UNSUPPORTED_ACTION',
+  );
+  assert.equal(env.recordedWrites.length, 0);
+
+  const res = await client.submitCatalogScript({
+    filename: 'win-net-diag.ps1',
+    appendEnter: true,
+    allowMultiline: false,
+    params: { InterfaceAlias: 'Ethernet' },
+  });
+
+  assert.deepEqual(res, {
+    runId: '99-1',
+    actionId: 'run_catalog_script',
+    stage: 'awaiting_button',
+    includesAutoUac: true,
+  });
+  assert.equal(receivedCommands.length, 1);
+  assert.equal(receivedCommands[0].cmd, 'submit_action');
+  assert.deepEqual(receivedCommands[0].params, {
+    actionId: 'run_catalog_script',
+    filename: 'win-net-diag.ps1',
+    appendEnter: true,
+    allowMultiline: false,
+    params: { InterfaceAlias: 'Ethernet' },
+  });
+
+  // Simulate multi-stage progress including separate approval_keystroke_sent and hid_reports_sent events.
+  const stages = [
+    { stage: 'delivering_shell', percent: 0, detail: 'Opening shell' },
+    { stage: 'approval_keystroke_sent', percent: 0, detail: 'Approval keystroke sent' },
+    { stage: 'typing', percent: 50, detail: 'Typing' },
+    { stage: 'hid_reports_sent', percent: 100, detail: 'HID reports sent' },
+  ];
+  for (let i = 0; i < stages.length; i += 1) {
+    await env.sendPeripheralJson(
+      {
+        event: 'action_progress',
+        runId: '99-1',
+        actionId: 'run_catalog_script',
+        stage: stages[i].stage,
+        percent: stages[i].percent,
+        includesAutoUac: true,
+        detail: stages[i].detail,
+      },
+      { msgId: 81 + i },
+    );
+  }
+
+  assert.equal(receivedEvents.length, 4);
+  assert.equal(receivedEvents[1].stage, 'approval_keystroke_sent');
+  assert.equal(receivedEvents[1].detail, 'Approval keystroke sent');
+  assert.equal(receivedEvents[1].includesAutoUac, true);
+  assert.equal(receivedEvents[3].stage, 'hid_reports_sent');
+  assert.equal(receivedEvents[3].detail, 'HID reports sent');
+  assert.notEqual(receivedEvents[1].stage, receivedEvents[3].stage);
+
+  await client.disconnect();
+});
+
+test('submitQuickType sends exact schema, rejects multiline when allowMultiline=false, and rejects autoApproveUac', async () => {
+  const receivedCommands = [];
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      receivedCommands.push(msg);
+      if (msg.cmd === 'submit_action' && msg.params.actionId === 'quick_type') {
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              runId: '100-1',
+              actionId: 'quick_type',
+              stage: 'awaiting_button',
+              includesAutoUac: false,
+            },
+          },
+          { msgId: 90 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+
+  await assert.rejects(
+    () =>
+      client.submitQuickType({
+        text: 'line1\nline2',
+        appendEnter: false,
+        allowMultiline: false,
+      }),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  await assert.rejects(
+    () =>
+      client.submitAction({
+        actionId: 'quick_type',
+        params: { text: 'Hello' },
+        autoApproveUac: true,
+      }),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  assert.equal(env.recordedWrites.length, 0);
+
+  const res1 = await client.submitQuickType({
+    text: 'Hello world',
+    appendEnter: false,
+    allowMultiline: false,
+  });
+  assert.equal(res1.includesAutoUac, false);
+  assert.deepEqual(receivedCommands[0].params, {
+    actionId: 'quick_type',
+    appendEnter: false,
+    allowMultiline: false,
+    params: { text: 'Hello world' },
+  });
+
+  await client.submitQuickType({
+    text: 'line1\r\nline2\n',
+    appendEnter: true,
+    allowMultiline: true,
+  });
+  assert.deepEqual(receivedCommands[1].params, {
+    actionId: 'quick_type',
+    appendEnter: true,
+    allowMultiline: true,
+    params: { text: 'line1\r\nline2\n' },
+  });
+
+  await client.disconnect();
+});
+
+test('Disconnect during run_catalog_script rejects in-flight command and NEVER replays on reconnect', async () => {
+  const sessionCommands = [];
+
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg, sessionIndex }) => {
+      sessionCommands.push({ sessionIndex, msg });
+      if (sessionIndex === 1 && msg.cmd === 'submit_action') {
+        queueMicrotask(() => env.triggerPeripheralDisconnect());
+        return;
+      }
+      if (sessionIndex === 2 && msg.cmd === 'get_status') {
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              mode: 'RUN',
+              sdHealthy: true,
+              sdStatus: 'OK',
+              chunkMaxBytes: 20,
+              activeRun: null,
+            },
+          },
+          { msgId: 95 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+
+  const inFlight = client.submitCatalogScript({
+    filename: 'win-net-diag.ps1',
+    appendEnter: true,
+    allowMultiline: false,
+    params: { InterfaceAlias: 'Ethernet' },
+  });
+  const queued = client.submitCatalogScript({
+    filename: 'linux-net-diag.sh',
+    appendEnter: true,
+    allowMultiline: false,
+    params: { IFACE: 'eth0' },
+  });
+
+  await assert.rejects(
+    inFlight,
+    (err) => err instanceof Error && err.code === 'BLE_DISCONNECTED',
+  );
+  await assert.rejects(
+    queued,
+    (err) => err instanceof Error && err.code === 'BLE_DISCONNECTED',
+  );
+  assert.equal(client.isConnected(), false);
+
+  await client.connect();
+  const status2 = await client.getStatus();
+  assert.equal(status2.mode, 'RUN');
+
+  const session2Msgs = sessionCommands.filter((entry) => entry.sessionIndex === 2);
+  assert.equal(session2Msgs.length, 1);
+  assert.equal(session2Msgs[0].msg.cmd, 'get_status');
+  assert.equal(
+    sessionCommands.some((entry) => entry.sessionIndex === 2 && entry.msg.cmd === 'submit_action'),
+    false,
+    'Reconnect must NEVER replay cancelled run_catalog_script',
   );
 
   await client.disconnect();

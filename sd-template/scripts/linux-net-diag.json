@@ -1,0 +1,21 @@
+{
+  "name": "Linux Network Diagnostics",
+  "description": "Read-only Linux network summary: host, timestamp, IP addresses, routes, and /etc/resolv.conf DNS settings.",
+  "os": "linux",
+  "mode": "hid_b64",
+  "openShell": "terminal_shortcut",
+  "admin": false,
+  "autoApproveUac": false,
+  "keepOpen": true,
+  "confirmButton": true,
+  "params": [
+    {
+      "name": "IFACE",
+      "label": "Interface Name (optional)",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "eth0",
+      "required": false
+    }
+  ]
+}

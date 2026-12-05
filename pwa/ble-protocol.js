@@ -18,6 +18,7 @@ export const MAX_WIRE_MESSAGE_BYTES_M1 = 4096;
 export const MAX_WIRE_MESSAGE_BYTES_M2 = 24576;
 export const MAX_EDITABLE_FILE_BYTES = 12288;
 export const BLE_REASSEMBLY_TIMEOUT_MS = 5000;
+export const MAX_QUICK_TYPE_BYTES = 4096;
 export const MAX_TEST_LABEL_BYTES = 64;
 
 export const FILE_COMMAND_TIMEOUT_MS = 30000;
@@ -305,6 +306,85 @@ export function validateTestLabel(label) {
     }
   }
   return { valid: true };
+}
+
+export function validateQuickTypeText(text, allowMultiline = false) {
+  if (typeof text !== 'string') {
+    return { valid: false, error: "Parameter 'text' must be a string" };
+  }
+  if (text.length === 0) {
+    return { valid: false, error: "Parameter 'text' must not be empty" };
+  }
+  const utf8Bytes = textEncoder.encode(text);
+  if (utf8Bytes.length > MAX_QUICK_TYPE_BYTES) {
+    return {
+      valid: false,
+      error: `Parameter 'text' exceeds ${MAX_QUICK_TYPE_BYTES}-byte maximum`,
+    };
+  }
+
+  if (!allowMultiline) {
+    for (let i = 0; i < utf8Bytes.length; i += 1) {
+      const b = utf8Bytes[i];
+      if (b === 0x00) {
+        return { valid: false, error: "Parameter 'text' must not contain NUL bytes" };
+      }
+      if (b === 0x0a || b === 0x0d) {
+        return {
+          valid: false,
+          error: 'Multiline text requires explicit allowMultiline=true',
+        };
+      }
+      if (b < 0x20 || b > 0x7e) {
+        return {
+          valid: false,
+          error: "Parameter 'text' must contain printable ASCII (0x20..0x7E) only",
+        };
+      }
+    }
+    return { valid: true, normalized: text };
+  }
+
+  let normalized = '';
+  for (let i = 0; i < utf8Bytes.length; i += 1) {
+    const b = utf8Bytes[i];
+    if (b === 0x00) {
+      return { valid: false, error: "Parameter 'text' must not contain NUL bytes" };
+    }
+    if (b === 0x0d) {
+      if (i + 1 < utf8Bytes.length && utf8Bytes[i + 1] === 0x0a) {
+        i += 1;
+      }
+      normalized += '\n';
+      continue;
+    }
+    if (b === 0x0a) {
+      normalized += '\n';
+      continue;
+    }
+    if (b < 0x20 || b > 0x7e) {
+      return {
+        valid: false,
+        error: "Parameter 'text' must contain printable ASCII (0x20..0x7E) and line breaks only",
+      };
+    }
+    normalized += String.fromCharCode(b);
+  }
+
+  let end = normalized.length;
+  while (end > 0 && normalized.charCodeAt(end - 1) === 0x0a) {
+    end -= 1;
+  }
+  normalized = normalized.slice(0, end);
+
+  if (normalized.length === 0) {
+    return {
+      valid: false,
+      error: "Parameter 'text' must not be empty after stripping trailing line breaks",
+    };
+  }
+
+  return { valid: true, normalized };
 }
 
 export function encodeFrames(
@@ -1102,24 +1182,160 @@ export class ScriptKnifeBleClient {
     }
   }
 
-  async submitAction(actionId, params = {}, _options = {}) {
-    if (actionId !== 'type_test_label') {
-      throw new BleCommandError(
-        `Unsupported action in Milestone 2: ${actionId}`,
-        'UNSUPPORTED_ACTION',
-      );
-    }
-    const label = params?.label ?? '';
-    const validation = validateTestLabel(label);
-    if (!validation.valid) {
-      throw new BleCommandError(validation.error, 'INVALID_PARAMS');
+  async submitAction(actionIdOrOptions, params = {}, options = {}) {
+    let actionId;
+    let actionParams;
+    let filename;
+    let appendEnter;
+    let allowMultiline;
+    let autoApproveUac;
+    let topLevelText;
+
+    if (
+      actionIdOrOptions &&
+      typeof actionIdOrOptions === 'object' &&
+      !Array.isArray(actionIdOrOptions)
+    ) {
+      actionId = actionIdOrOptions.actionId;
+      actionParams = actionIdOrOptions.params ?? {};
+      filename = actionIdOrOptions.filename;
+      appendEnter = actionIdOrOptions.appendEnter ?? false;
+      allowMultiline = actionIdOrOptions.allowMultiline ?? false;
+      autoApproveUac = actionIdOrOptions.autoApproveUac ?? false;
+      topLevelText = actionIdOrOptions.text;
+    } else {
+      actionId = actionIdOrOptions;
+      actionParams = params ?? {};
+      filename = options?.filename;
+      appendEnter = options?.appendEnter ?? false;
+      allowMultiline = options?.allowMultiline ?? false;
+      autoApproveUac = options?.autoApproveUac ?? false;
+      topLevelText = undefined;
     }
 
-    return this.sendCommand('submit_action', {
-      actionId: 'type_test_label',
-      params: { label },
-      appendEnter: false,
-      allowMultiline: false,
+    if (typeof appendEnter !== 'boolean') {
+      throw new BleCommandError("Field 'appendEnter' must be a boolean", 'INVALID_PARAMS');
+    }
+    if (typeof allowMultiline !== 'boolean') {
+      throw new BleCommandError("Field 'allowMultiline' must be a boolean", 'INVALID_PARAMS');
+    }
+    if (typeof autoApproveUac !== 'boolean') {
+      throw new BleCommandError("Field 'autoApproveUac' must be a boolean", 'INVALID_PARAMS');
+    }
+    if (!actionParams || typeof actionParams !== 'object' || Array.isArray(actionParams)) {
+      throw new BleCommandError("Field 'params' must be a plain object", 'INVALID_PARAMS');
+    }
+
+    if (actionId === 'type_test_label') {
+      if (appendEnter) {
+        throw new BleCommandError('type_test_label does not allow appendEnter', 'INVALID_PARAMS');
+      }
+      if (allowMultiline) {
+        throw new BleCommandError('type_test_label does not allow multiline input', 'INVALID_PARAMS');
+      }
+      if (autoApproveUac) {
+        throw new BleCommandError('type_test_label does not allow autoApproveUac', 'INVALID_PARAMS');
+      }
+      const label = actionParams.label ?? '';
+      const validation = validateTestLabel(label);
+      if (!validation.valid) {
+        throw new BleCommandError(validation.error, 'INVALID_PARAMS');
+      }
+
+      return this.sendCommand('submit_action', {
+        actionId: 'type_test_label',
+        params: { label },
+        appendEnter: false,
+        allowMultiline: false,
+      });
+    }
+
+    if (actionId === 'quick_type') {
+      if (autoApproveUac) {
+        throw new BleCommandError('quick_type never allows autoApproveUac', 'INVALID_PARAMS');
+      }
+      for (const key of Object.keys(actionParams)) {
+        if (key !== 'text') {
+          throw new BleCommandError(`Unsupported parameter for quick_type: ${key}`, 'INVALID_PARAMS');
+        }
+      }
+      const text = Object.prototype.hasOwnProperty.call(actionParams, 'text')
+        ? actionParams.text
+        : (topLevelText ?? '');
+      const validation = validateQuickTypeText(text, allowMultiline);
+      if (!validation.valid) {
+        throw new BleCommandError(validation.error, 'INVALID_PARAMS');
+      }
+
+      return this.sendCommand('submit_action', {
+        actionId: 'quick_type',
+        appendEnter,
+        allowMultiline,
+        params: { text },
+      });
+    }
+
+    if (actionId === 'run_catalog_script') {
+      if (typeof filename !== 'string' || !isSafeScriptFilename(filename)) {
+        throw new BleCommandError(
+          `Invalid script filename: ${String(filename)}`,
+          'INVALID_PARAMS',
+        );
+      }
+      const cleanParams = {};
+      for (const [key, val] of Object.entries(actionParams)) {
+        if (typeof key !== 'string' || key.length === 0) {
+          throw new BleCommandError('Script parameter names must be non-empty strings', 'INVALID_PARAMS');
+        }
+        if (typeof val !== 'string') {
+          throw new BleCommandError(
+            `Script parameter '${key}' value must be a string`,
+            'INVALID_PARAMS',
+          );
+        }
+        cleanParams[key] = val;
+      }
+
+      return this.sendCommand('submit_action', {
+        actionId: 'run_catalog_script',
+        filename,
+        appendEnter,
+        allowMultiline,
+        params: cleanParams,
+      });
+    }
+
+    throw new BleCommandError(
+      `Action not allowlisted: ${String(actionId)}`,
+      'UNSUPPORTED_ACTION',
+    );
+  }
+
+  submitCatalogScript({
+    filename,
+    params = {},
+    appendEnter = false,
+    allowMultiline = false,
+  } = {}) {
+    return this.submitAction({
+      actionId: 'run_catalog_script',
+      filename,
+      params,
+      appendEnter,
+      allowMultiline,
+    });
+  }
+
+  submitQuickType({
+    text,
+    appendEnter = false,
+    allowMultiline = false,
+  } = {}) {
+    return this.submitAction({
+      actionId: 'quick_type',
+      params: { text },
+      appendEnter,
+      allowMultiline,
     });
   }
 }

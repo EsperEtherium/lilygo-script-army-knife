@@ -1,4 +1,4 @@
-const CACHE_NAME = 'scriptknife-pwa-m2-v1';
+const CACHE_NAME = 'scriptknife-pwa-m3-v1';
 const PRECACHE_ASSETS = [
   './',
   './index.html',

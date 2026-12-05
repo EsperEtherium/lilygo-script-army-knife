@@ -1,0 +1,21 @@
+{
+  "name": "Windows Network Diagnostics",
+  "description": "Read-only Windows network summary: host, timestamp, adapter link status, IPv4/IPv6 addresses, routes/gateway, and DNS servers.",
+  "os": "windows",
+  "mode": "drive",
+  "openShell": "run_dialog",
+  "admin": false,
+  "autoApproveUac": false,
+  "keepOpen": true,
+  "confirmButton": true,
+  "params": [
+    {
+      "name": "InterfaceAlias",
+      "label": "Interface Alias (optional)",
+      "type": "text",
+      "defaultValue": "",
+      "placeholder": "Ethernet",
+      "required": false
+    }
+  ]
+}

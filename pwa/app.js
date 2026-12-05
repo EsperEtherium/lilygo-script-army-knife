@@ -1,11 +1,13 @@
 import {
   BLE_BASELINE_CHUNK_BYTES,
   MAX_EDITABLE_FILE_BYTES,
+  MAX_QUICK_TYPE_BYTES,
   MAX_TEST_LABEL_BYTES,
   MAX_WIRE_MESSAGE_BYTES_M2,
   ScriptKnifeBleClient,
   isDeletablePath,
   isSafeEditablePath,
+  validateQuickTypeText,
   validateTestLabel,
 } from './ble-protocol.js';
 
@@ -20,7 +22,7 @@ const STAGE_LABELS = {
   idle: 'Idle',
   awaiting_button: 'Awaiting Physical Button',
   delivering_shell: 'Delivering Shell',
-  approval_keystroke_sent: 'Approval Keystroke Sent',
+  approval_keystroke_sent: 'Approval keystroke sent',
   typing: 'Typing',
   hid_reports_sent: 'HID reports sent',
   aborted: 'Aborted',
@@ -44,7 +46,39 @@ const els = {
   runProgressBar: document.getElementById('run-progress-bar'),
   runProgressText: document.getElementById('run-progress-text'),
   runDetail: document.getElementById('run-detail'),
+  runAutoUacBanner: document.getElementById('run-auto-uac-banner'),
+  runAutoUacHeading: document.getElementById('run-auto-uac-heading'),
+  runApprovalNote: document.getElementById('run-approval-note'),
   runOutcomeNote: document.getElementById('run-outcome-note'),
+
+  runnerCard: document.getElementById('script-runner-card'),
+  runnerEmpty: document.getElementById('runner-empty'),
+  runnerForm: document.getElementById('script-runner-form'),
+  runnerScriptName: document.getElementById('runner-script-name'),
+  runnerOsBadge: document.getElementById('runner-os-badge'),
+  runnerModeBadge: document.getElementById('runner-mode-badge'),
+  runnerAdminBadge: document.getElementById('runner-admin-badge'),
+  runnerAutoUacBadge: document.getElementById('runner-autouac-badge'),
+  runnerScriptFilename: document.getElementById('runner-script-filename'),
+  runnerScriptDesc: document.getElementById('runner-script-desc'),
+  runnerAutoUacBanner: document.getElementById('runner-auto-uac-banner'),
+  runnerAutoUacTitle: document.getElementById('runner-auto-uac-title'),
+  runnerParamsSection: document.getElementById('runner-params-section'),
+  runnerParamsContainer: document.getElementById('runner-params-container'),
+  runnerAppendEnter: document.getElementById('runner-append-enter'),
+  runnerEnterHint: document.getElementById('runner-enter-hint'),
+  runnerMultilineRow: document.getElementById('runner-multiline-row'),
+  runnerAllowMultiline: document.getElementById('runner-allow-multiline'),
+  runnerError: document.getElementById('runner-error'),
+  submitRunnerBtn: document.getElementById('submit-runner-btn'),
+
+  quickTypeForm: document.getElementById('quick-type-form'),
+  quickTypeInput: document.getElementById('quick-type-input'),
+  quickTypeCounter: document.getElementById('quick-type-counter'),
+  quickTypeAppendEnter: document.getElementById('quick-type-append-enter'),
+  quickTypeAllowMultiline: document.getElementById('quick-type-allow-multiline'),
+  quickTypeError: document.getElementById('quick-type-error'),
+  submitQuickTypeBtn: document.getElementById('submit-quick-type-btn'),
 
   editorModeChip: document.getElementById('editor-mode-chip'),
   toggleEditModeBtn: document.getElementById('toggle-edit-mode-btn'),
@@ -115,6 +149,11 @@ const state = {
   config: null,
   scripts: [],
   activeRun: null,
+  runnerFilename: '',
+  runnerParamValues: {},
+  runnerAppendEnter: false,
+  runnerAllowMultiline: false,
+  runnerErrorText: '',
   selectedPath: '/scripts/sample-readme.txt',
   editorStatusText: 'Connect to browse or edit files.',
   editorErrorText: '',
@@ -122,8 +161,20 @@ const state = {
   logs: [],
 };
 
+let renderedRunnerSignature = '';
+
 const utf8Encoder = new TextEncoder();
 const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+
+function formatOsLabel(os) {
+  if (os === 'windows') {
+    return 'Windows';
+  }
+  if (os === 'linux') {
+    return 'Linux';
+  }
+  return 'Any';
+}
 
 function isStaleSession(epoch) {
   return epoch !== state.sessionEpoch || !bleClient.isConnected();
@@ -269,8 +320,10 @@ function renderConnectionAndStatus() {
   els.disconnectBtn.disabled = !state.connected;
   els.refreshBtn.disabled = !state.connected || state.submitting || isAnyEditOperationBusy();
   els.stopBtn.disabled = !state.connected || !active;
-  els.submitLabelBtn.disabled =
-    !state.connected || state.submitting || active || inBleEdit || state.modeChanging;
+  const canQueueHid =
+    state.connected && !state.submitting && !active && !inBleEdit && !state.modeChanging;
+  els.submitLabelBtn.disabled = !canQueueHid;
+  els.submitQuickTypeBtn.disabled = !canQueueHid;
 
   // SD Health Banner
   if (!state.connected || !state.status) {
@@ -288,7 +341,7 @@ function renderConnectionAndStatus() {
     const fault = state.status.sdStatus || 'NO SD CARD';
     els.sdBanner.hidden = false;
     els.sdBanner.className = 'banner banner-danger';
-    els.sdBanner.textContent = `microSD unavailable (${fault}) — Catalog & BLE_EDIT disabled, but type_test_label remains fully operational.`;
+    els.sdBanner.textContent = `microSD unavailable (${fault}) — Catalog & BLE_EDIT disabled, but Quick Type and type_test_label remain operational.`;
   }
 }
 
@@ -300,13 +353,17 @@ function renderRunState() {
     if (!state.connected) {
       els.runMeta.textContent = 'Connect to a paired ScriptKnife dongle to start.';
     } else if (isBleEditMode()) {
-      els.runMeta.textContent = 'HID actions paused while BLE_EDIT mode is active. Return to RUN to run actions.';
+      els.runMeta.textContent =
+        'HID actions paused while BLE_EDIT mode is active. Return to RUN to run actions.';
     } else {
-      els.runMeta.textContent = 'No active run. Submit a test label below.';
+      els.runMeta.textContent =
+        'No active run. Select a catalog script to run, or use Quick Type / Test Label below.';
     }
     els.runProgressBar.style.width = '0%';
     els.runProgressText.textContent = '0%';
     els.runDetail.textContent = 'Waiting for action.';
+    els.runAutoUacBanner.hidden = true;
+    els.runApprovalNote.hidden = true;
     els.runOutcomeNote.hidden = true;
     els.runCard.dataset.stage = 'idle';
     return;
@@ -314,6 +371,9 @@ function renderRunState() {
 
   const stage = run.stage || 'idle';
   const pct = Math.max(0, Math.min(100, Number(run.percent) || 0));
+  const actionLabel = run.label && run.label !== run.actionId
+    ? `${run.label} (${run.actionId})`
+    : (run.actionId || 'type_test_label');
   els.runStageBadge.textContent = STAGE_LABELS[stage] || stage;
   els.runCard.dataset.stage = stage;
 
@@ -321,24 +381,47 @@ function renderRunState() {
     els.runStageBadge.className = 'badge badge-ok';
   } else if (stage === 'aborted' || stage === 'error') {
     els.runStageBadge.className = 'badge badge-danger';
-  } else if (stage === 'awaiting_button') {
+  } else if (stage === 'awaiting_button' || stage === 'approval_keystroke_sent') {
     els.runStageBadge.className = 'badge badge-warn';
-  } else if (stage === 'typing') {
+  } else if (stage === 'delivering_shell' || stage === 'typing') {
     els.runStageBadge.className = 'badge badge-info';
   } else {
     els.runStageBadge.className = 'badge badge-muted';
   }
 
-  els.runMeta.textContent = `Action: ${run.actionId || 'type_test_label'} • Run ID: ${run.runId || '--'}`;
+  els.runMeta.textContent = `Action: ${actionLabel} • Run ID: ${run.runId || '--'}`;
   els.runProgressBar.style.width = `${pct}%`;
   els.runProgressText.textContent = `${pct}%`;
 
+  const showAutoUac = Boolean(run.includesAutoUac);
+  els.runAutoUacBanner.hidden = !showAutoUac;
+  if (showAutoUac) {
+    els.runAutoUacHeading.textContent = `${run.label || run.actionId} — Includes automatic UAC approval`;
+  }
+
+  const sawApproval = Boolean(run.approvalKeystrokeSent || stage === 'approval_keystroke_sent');
+  els.runApprovalNote.hidden = !sawApproval;
+  if (sawApproval) {
+    els.runApprovalNote.textContent =
+      'Approval keystroke sent — reported separately from HID reports sent. The dongle cannot identify the UAC dialog or confirm that elevation succeeded.';
+  }
+
   if (stage === 'awaiting_button') {
-    els.runDetail.textContent =
-      'Press GPIO0 physically on the T-Dongle-S3 to confirm (if already held, release and press freshly).';
+    els.runDetail.textContent = showAutoUac
+      ? 'Includes automatic UAC approval — press GPIO0 physically on the T-Dongle-S3 to confirm (if already held, release and press freshly).'
+      : 'Press GPIO0 physically on the T-Dongle-S3 to confirm (if already held, release and press freshly).';
+    els.runOutcomeNote.hidden = true;
+  } else if (stage === 'delivering_shell') {
+    els.runDetail.textContent = 'Delivering shell launch shortcut...';
+    els.runOutcomeNote.hidden = true;
+  } else if (stage === 'approval_keystroke_sent') {
+    els.runDetail.textContent = 'Approval keystroke sent';
+    els.runOutcomeNote.hidden = true;
+  } else if (stage === 'typing') {
+    els.runDetail.textContent = 'Typing HID keystrokes...';
     els.runOutcomeNote.hidden = true;
   } else if (stage === 'hid_reports_sent') {
-    els.runDetail.textContent = run.detail || 'HID reports sent';
+    els.runDetail.textContent = 'HID reports sent';
     els.runOutcomeNote.hidden = false;
     els.runOutcomeNote.textContent =
       'HID reports sent by dongle (USB keystroke delivery completed; verify host window outcome directly on the PC).';
@@ -454,6 +537,187 @@ function populateConfigForm(cfg) {
   els.cfgConfirmTap.checked = Boolean(cfg.requireConfirmTap);
 }
 
+function selectScriptForRunner(entry) {
+  if (!entry || typeof entry.filename !== 'string') {
+    return;
+  }
+  state.runnerFilename = entry.filename;
+  const nextParams = {};
+  if (Array.isArray(entry.params)) {
+    for (const p of entry.params) {
+      if (p && typeof p.name === 'string') {
+        nextParams[p.name] = typeof p.defaultValue === 'string' ? p.defaultValue : '';
+      }
+    }
+  }
+  state.runnerParamValues = nextParams;
+  state.runnerAppendEnter = entry.mode === 'drive' || entry.mode === 'hid_b64';
+  state.runnerAllowMultiline = false;
+  state.runnerErrorText = '';
+  renderedRunnerSignature = '';
+  renderCatalog();
+  renderScriptRunner();
+  els.runnerCard?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+}
+
+function renderScriptRunner() {
+  const entry = state.scripts.find((s) => s.filename === state.runnerFilename) || null;
+  if (!state.connected || !entry) {
+    if (!state.connected) {
+      state.runnerFilename = '';
+      state.runnerParamValues = {};
+      renderedRunnerSignature = '';
+    }
+    els.runnerEmpty.hidden = false;
+    els.runnerForm.hidden = true;
+    els.submitRunnerBtn.disabled = true;
+    return;
+  }
+
+  const active = isRunActive(state.activeRun);
+  const canRun =
+    state.connected &&
+    state.status?.mode === 'RUN' &&
+    isSdHealthy() &&
+    !active &&
+    !state.submitting &&
+    !state.modeChanging;
+
+  els.runnerEmpty.hidden = true;
+  els.runnerForm.hidden = false;
+
+  const displayName = entry.name || entry.filename;
+  els.runnerScriptName.textContent = displayName;
+  els.runnerOsBadge.textContent = formatOsLabel(entry.os);
+  els.runnerModeBadge.textContent = entry.mode || 'hid_raw';
+  els.runnerAdminBadge.hidden = !entry.admin;
+  els.runnerAutoUacBadge.hidden = !entry.autoApproveUac;
+  els.runnerScriptFilename.textContent = `/scripts/${entry.filename} • openShell: ${
+    entry.openShell || 'active_window'
+  } • keepOpen: ${entry.keepOpen ? 'true' : 'false'}`;
+  els.runnerScriptDesc.textContent = entry.description || 'No description.';
+
+  // Prominent opt-in Auto-UAC disclosure banner
+  els.runnerAutoUacBanner.hidden = !entry.autoApproveUac;
+  if (entry.autoApproveUac) {
+    els.runnerAutoUacTitle.textContent = `${displayName} — Includes automatic UAC approval`;
+  }
+
+  // Dynamic parameter inputs (rebuild only when selected script or param schema changes)
+  const declaredParams = Array.isArray(entry.params) ? entry.params : [];
+  const signature = JSON.stringify({
+    filename: entry.filename,
+    params: declaredParams.map((p) => ({
+      name: p.name,
+      label: p.label,
+      type: p.type,
+      placeholder: p.placeholder,
+      required: Boolean(p.required),
+    })),
+  });
+
+  els.runnerParamsSection.hidden = declaredParams.length === 0;
+  if (signature !== renderedRunnerSignature) {
+    renderedRunnerSignature = signature;
+    els.runnerParamsContainer.textContent = '';
+
+    for (const p of declaredParams) {
+      const fieldWrap = document.createElement('label');
+      fieldWrap.className = 'param-field';
+
+      const labelRow = document.createElement('span');
+      labelRow.className = 'field-label';
+      labelRow.textContent = p.label || p.name;
+      if (p.required) {
+        const reqSpan = document.createElement('span');
+        reqSpan.className = 'param-required';
+        reqSpan.textContent = ' *';
+        labelRow.appendChild(reqSpan);
+      }
+
+      const input = document.createElement('input');
+      input.type = 'text';
+      input.autocomplete = 'off';
+      input.autocapitalize = 'off';
+      input.spellcheck = false;
+      input.dataset.paramName = p.name;
+      input.placeholder = typeof p.placeholder === 'string' ? p.placeholder : '';
+      input.required = Boolean(p.required);
+      const currentVal = Object.prototype.hasOwnProperty.call(state.runnerParamValues, p.name)
+        ? state.runnerParamValues[p.name]
+        : (typeof p.defaultValue === 'string' ? p.defaultValue : '');
+      state.runnerParamValues[p.name] = currentVal;
+      input.value = currentVal;
+
+      input.addEventListener('input', () => {
+        state.runnerParamValues[p.name] = input.value;
+        state.runnerErrorText = '';
+        els.runnerError.hidden = true;
+        els.runnerError.textContent = '';
+      });
+
+      fieldWrap.append(labelRow, input);
+      els.runnerParamsContainer.appendChild(fieldWrap);
+    }
+  }
+
+  const paramInputs = els.runnerParamsContainer.querySelectorAll('input[data-param-name]');
+  for (const input of paramInputs) {
+    input.disabled = state.submitting || state.modeChanging;
+  }
+
+  els.runnerAppendEnter.checked = Boolean(state.runnerAppendEnter);
+  els.runnerAppendEnter.disabled = state.submitting || state.modeChanging;
+  els.runnerEnterHint.textContent =
+    `Explicitly controls whether Enter is sent after typing (independent of keepOpen=${
+      entry.keepOpen ? 'true' : 'false'
+    }).`;
+
+  const isHidRaw = entry.mode === 'hid_raw';
+  els.runnerMultilineRow.hidden = !isHidRaw;
+  els.runnerAllowMultiline.checked = isHidRaw && Boolean(state.runnerAllowMultiline);
+  els.runnerAllowMultiline.disabled = !isHidRaw || state.submitting || state.modeChanging;
+
+  els.runnerError.hidden = !state.runnerErrorText;
+  els.runnerError.textContent = state.runnerErrorText;
+
+  els.submitRunnerBtn.disabled = !canRun;
+  els.submitRunnerBtn.textContent = entry.autoApproveUac
+    ? 'Queue / Run Script (Includes Automatic UAC Approval)'
+    : 'Queue / Run Script';
+}
+
+function updateQuickTypeUi() {
+  const text = els.quickTypeInput.value;
+  const allowMultiline = Boolean(els.quickTypeAllowMultiline.checked);
+  const byteLen = utf8Encoder.encode(text).length;
+
+  els.quickTypeCounter.textContent = `${byteLen} / ${MAX_QUICK_TYPE_BYTES} ASCII bytes`;
+  els.quickTypeCounter.className = 'byte-counter';
+  if (byteLen > MAX_QUICK_TYPE_BYTES) {
+    els.quickTypeCounter.classList.add('is-over');
+  } else if (byteLen >= Math.floor(MAX_QUICK_TYPE_BYTES * 0.85)) {
+    els.quickTypeCounter.classList.add('is-warn');
+  }
+
+  if (text.length === 0) {
+    els.quickTypeError.hidden = true;
+    els.quickTypeError.textContent = '';
+    return true;
+  }
+
+  const check = validateQuickTypeText(text, allowMultiline);
+  if (!check.valid) {
+    els.quickTypeError.hidden = false;
+    els.quickTypeError.textContent = check.error;
+    return false;
+  }
+
+  els.quickTypeError.hidden = true;
+  els.quickTypeError.textContent = '';
+  return true;
+}
+
 function renderCatalog() {
   els.catalogList.textContent = '';
   els.catalogCount.textContent = String(state.scripts.length);
@@ -461,7 +725,7 @@ function renderCatalog() {
   if (!state.connected) {
     els.catalogEmpty.hidden = false;
     els.catalogEmpty.textContent =
-      'Connect to browse scripts on the microSD card. Click any script to open in the editor.';
+      'Connect to browse scripts on the microSD card. Click Run to configure and queue a script, or Open / Edit to inspect it in the editor.';
     return;
   }
 
@@ -469,18 +733,25 @@ function renderCatalog() {
     els.catalogEmpty.hidden = false;
     els.catalogEmpty.textContent = state.status?.sdHealthy
       ? 'No supported scripts found in /scripts/ on the microSD card.'
-      : 'No microSD catalog available (type_test_label does not require a microSD card).';
+      : 'No microSD catalog available (Quick Type and type_test_label do not require a microSD card).';
     return;
   }
 
   els.catalogEmpty.hidden = true;
   const activePath = els.editorPathInput.value.trim();
+  const canRunCatalog =
+    state.connected &&
+    state.status?.mode === 'RUN' &&
+    isSdHealthy() &&
+    !isRunActive(state.activeRun) &&
+    !state.submitting &&
+    !state.modeChanging;
 
   for (const item of state.scripts) {
     const scriptPath = `/scripts/${item.filename}`;
     const li = document.createElement('li');
     li.className = 'catalog-item';
-    if (activePath === scriptPath) {
+    if (activePath === scriptPath || state.runnerFilename === item.filename) {
       li.classList.add('is-selected');
     }
 
@@ -495,13 +766,28 @@ function renderCatalog() {
 
     const osTag = document.createElement('span');
     osTag.className = 'chip';
-    osTag.textContent = item.os || 'any';
+    osTag.textContent = formatOsLabel(item.os);
 
     const modeTag = document.createElement('span');
     modeTag.className = 'chip';
     modeTag.textContent = item.mode || 'hid_raw';
 
     tags.append(osTag, modeTag);
+
+    if (item.admin) {
+      const adminTag = document.createElement('span');
+      adminTag.className = 'badge badge-warn';
+      adminTag.textContent = 'Admin';
+      tags.appendChild(adminTag);
+    }
+
+    if (item.autoApproveUac) {
+      const autoUacTag = document.createElement('span');
+      autoUacTag.className = 'badge badge-danger';
+      autoUacTag.textContent = 'Auto-UAC';
+      tags.appendChild(autoUacTag);
+    }
+
     header.append(title, tags);
 
     const fileLine = document.createElement('div');
@@ -517,10 +803,20 @@ function renderCatalog() {
     const actions = document.createElement('div');
     actions.className = 'catalog-item-actions';
 
+    const runBtn = document.createElement('button');
+    runBtn.type = 'button';
+    runBtn.className = 'btn btn-small btn-primary';
+    runBtn.textContent = state.runnerFilename === item.filename ? 'Selected to Run' : 'Run';
+    runBtn.disabled = !canRunCatalog;
+    runBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      selectScriptForRunner(item);
+    });
+
     const openBtn = document.createElement('button');
     openBtn.type = 'button';
     openBtn.className = 'btn btn-small btn-secondary';
-    openBtn.textContent = isBleEditMode() ? 'Edit Script' : 'Preview Script';
+    openBtn.textContent = isBleEditMode() ? 'Edit Script' : 'Open / Edit';
     openBtn.disabled = isAnyEditOperationBusy();
     openBtn.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -538,7 +834,7 @@ function renderCatalog() {
       loadSidecarIntoEditor(sidecarPath, item.name || item.filename);
     });
 
-    actions.append(openBtn, sidecarBtn);
+    actions.append(runBtn, openBtn, sidecarBtn);
     li.append(header, fileLine, desc, actions);
     li.addEventListener('click', () => {
       if (!isAnyEditOperationBusy()) {
@@ -620,33 +916,56 @@ function renderAll() {
   renderConnectionAndStatus();
   renderRunState();
   renderCatalog();
+  renderScriptRunner();
   renderDeviceInfo();
   updateEditorControls();
+  updateQuickTypeUi();
   updateLabelValidationUi();
 }
 
 function handleActionProgress(evt) {
+  const prev = state.activeRun;
+  const incomingRunId = evt.runId || prev?.runId || '';
+  const sameRun = Boolean(prev && prev.runId && incomingRunId === prev.runId);
+  const stage = evt.stage || 'idle';
+  const approvalKeystrokeSent =
+    (sameRun && Boolean(prev.approvalKeystrokeSent)) || stage === 'approval_keystroke_sent';
+
   state.activeRun = {
-    runId: evt.runId || state.activeRun?.runId || '',
-    actionId: evt.actionId || state.activeRun?.actionId || 'type_test_label',
-    stage: evt.stage || 'idle',
+    runId: incomingRunId,
+    actionId: evt.actionId || (sameRun ? prev.actionId : 'type_test_label'),
+    label: sameRun && prev.label ? prev.label : (evt.actionId || 'type_test_label'),
+    stage,
     percent: Number(evt.percent) || 0,
-    includesAutoUac: Boolean(evt.includesAutoUac),
+    includesAutoUac:
+      typeof evt.includesAutoUac === 'boolean'
+        ? evt.includesAutoUac
+        : Boolean(sameRun && prev.includesAutoUac),
+    approvalKeystrokeSent,
     detail: evt.detail || '',
   };
 
-  const level =
-    evt.stage === 'aborted' || evt.stage === 'error'
-      ? 'warn'
-      : evt.stage === 'hid_reports_sent'
-        ? 'ok'
-        : 'info';
-  addLog(
-    `[${state.activeRun.runId}] ${evt.stage} (${state.activeRun.percent}%): ${evt.detail || ''}`,
-    level,
-  );
+  if (stage === 'approval_keystroke_sent') {
+    addLog(
+      `[${state.activeRun.runId}] Approval keystroke sent (reported separately from HID reports sent; verify UAC elevation outcome on host PC).`,
+      'warn',
+    );
+  } else {
+    const level =
+      stage === 'aborted' || stage === 'error'
+        ? 'warn'
+        : stage === 'hid_reports_sent'
+          ? 'ok'
+          : 'info';
+    addLog(
+      `[${state.activeRun.runId}] ${stage} (${state.activeRun.percent}%): ${evt.detail || ''}`,
+      level,
+    );
+  }
   renderConnectionAndStatus();
   renderRunState();
+  renderCatalog();
+  renderScriptRunner();
   updateEditorControls();
 }
 
@@ -695,6 +1014,10 @@ function handleDisconnect(info) {
   state.config = null;
   state.scripts = [];
   state.activeRun = null;
+  state.runnerFilename = '';
+  state.runnerParamValues = {};
+  state.runnerErrorText = '';
+  renderedRunnerSignature = '';
   state.editorStatusText = 'Disconnected — chunk size reset to 20 B baseline.';
   state.editorErrorText = '';
   state.configStatusText = '';
@@ -729,8 +1052,17 @@ async function refreshDeviceState() {
     (status.chunkMaxBytes ?? BLE_BASELINE_CHUNK_BYTES) > BLE_BASELINE_CHUNK_BYTES &&
       bleClient.getChunkMaxBytes() > BLE_BASELINE_CHUNK_BYTES,
   );
-  state.activeRun = status.activeRun || state.activeRun;
-  if (!status.activeRun && isRunActive(state.activeRun)) {
+  if (status.activeRun) {
+    const prev = state.activeRun;
+    const sameRun = Boolean(prev && prev.runId && status.activeRun.runId === prev.runId);
+    state.activeRun = {
+      ...status.activeRun,
+      label: sameRun && prev.label ? prev.label : status.activeRun.actionId,
+      approvalKeystrokeSent:
+        (sameRun && Boolean(prev.approvalKeystrokeSent)) ||
+        status.activeRun.stage === 'approval_keystroke_sent',
+    };
+  } else if (isRunActive(state.activeRun)) {
     state.activeRun = null;
   }
 
@@ -753,6 +1085,11 @@ async function refreshDeviceState() {
   }
 
   state.scripts = Array.isArray(scriptsRes?.scripts) ? scriptsRes.scripts : [];
+  if (state.runnerFilename && !state.scripts.some((s) => s.filename === state.runnerFilename)) {
+    state.runnerFilename = '';
+    state.runnerParamValues = {};
+    renderedRunnerSignature = '';
+  }
   state.config = configRes;
   populateConfigForm(configRes);
   renderAll();
@@ -864,9 +1201,11 @@ async function handleSubmitLabel(event) {
     state.activeRun = {
       runId: res.runId,
       actionId: res.actionId,
+      label: 'type_test_label',
       stage: res.stage || 'awaiting_button',
       percent: 0,
       includesAutoUac: false,
+      approvalKeystrokeSent: false,
       detail: 'Awaiting physical button confirmation',
     };
     addLog(`Submitted type_test_label (run ${res.runId}); press GPIO0 on dongle to confirm.`, 'info');
@@ -882,6 +1221,176 @@ async function handleSubmitLabel(event) {
     state.submitting = false;
     renderConnectionAndStatus();
     renderRunState();
+    renderCatalog();
+    renderScriptRunner();
+    updateEditorControls();
+  }
+}
+
+async function handleSubmitCatalogScript(event) {
+  event.preventDefault();
+  if (
+    !bleClient.isConnected() ||
+    state.submitting ||
+    state.modeChanging ||
+    state.status?.mode !== 'RUN' ||
+    !isSdHealthy() ||
+    isRunActive(state.activeRun)
+  ) {
+    return;
+  }
+
+  const entry = state.scripts.find((s) => s.filename === state.runnerFilename);
+  if (!entry) {
+    state.runnerErrorText = 'Select a script from the MicroSD Catalog first.';
+    renderScriptRunner();
+    return;
+  }
+
+  const paramsPayload = {};
+  const declaredParams = Array.isArray(entry.params) ? entry.params : [];
+  for (const p of declaredParams) {
+    const val = String(state.runnerParamValues[p.name] ?? p.defaultValue ?? '');
+    if (p.required && val.trim().length === 0) {
+      state.runnerErrorText = `Missing required parameter: ${p.label || p.name}`;
+      renderScriptRunner();
+      return;
+    }
+    paramsPayload[p.name] = val;
+  }
+
+  const appendEnter = Boolean(state.runnerAppendEnter);
+  const allowMultiline = entry.mode === 'hid_raw' ? Boolean(state.runnerAllowMultiline) : false;
+
+  const epoch = state.sessionEpoch;
+  state.submitting = true;
+  state.runnerErrorText = '';
+  renderConnectionAndStatus();
+  renderCatalog();
+  renderScriptRunner();
+
+  try {
+    const res = await bleClient.submitCatalogScript({
+      filename: entry.filename,
+      params: paramsPayload,
+      appendEnter,
+      allowMultiline,
+    });
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    const includesAutoUac = Boolean(res.includesAutoUac);
+    const displayName = entry.name || entry.filename;
+    state.activeRun = {
+      runId: res.runId,
+      actionId: res.actionId || 'run_catalog_script',
+      label: displayName,
+      stage: res.stage || 'awaiting_button',
+      percent: 0,
+      includesAutoUac,
+      approvalKeystrokeSent: false,
+      detail: includesAutoUac
+        ? 'Includes automatic UAC approval — awaiting physical button confirmation'
+        : 'Awaiting physical button confirmation',
+    };
+    addLog(
+      includesAutoUac
+        ? `Submitted ${displayName} (${entry.filename}, run ${res.runId}) — Includes automatic UAC approval; press GPIO0 on dongle to confirm.`
+        : `Submitted ${displayName} (${entry.filename}, run ${res.runId}); press GPIO0 on dongle to confirm.`,
+      includesAutoUac ? 'warn' : 'info',
+    );
+  } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.runnerErrorText = err.message;
+    addLog(`Catalog script submit rejected: ${err.message}`, 'error');
+  } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.submitting = false;
+    renderConnectionAndStatus();
+    renderRunState();
+    renderCatalog();
+    renderScriptRunner();
+    updateEditorControls();
+  }
+}
+
+async function handleSubmitQuickType(event) {
+  event.preventDefault();
+  if (
+    !bleClient.isConnected() ||
+    state.submitting ||
+    state.modeChanging ||
+    isBleEditMode() ||
+    isRunActive(state.activeRun)
+  ) {
+    return;
+  }
+
+  const text = els.quickTypeInput.value;
+  const appendEnter = Boolean(els.quickTypeAppendEnter.checked);
+  const allowMultiline = Boolean(els.quickTypeAllowMultiline.checked);
+
+  const check = validateQuickTypeText(text, allowMultiline);
+  if (!check.valid) {
+    els.quickTypeError.hidden = false;
+    els.quickTypeError.textContent = check.error;
+    return;
+  }
+
+  const epoch = state.sessionEpoch;
+  state.submitting = true;
+  els.quickTypeError.hidden = true;
+  els.quickTypeError.textContent = '';
+  renderConnectionAndStatus();
+  renderCatalog();
+  renderScriptRunner();
+
+  try {
+    const res = await bleClient.submitQuickType({
+      text,
+      appendEnter,
+      allowMultiline,
+    });
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.activeRun = {
+      runId: res.runId,
+      actionId: res.actionId || 'quick_type',
+      label: 'Quick Type',
+      stage: res.stage || 'awaiting_button',
+      percent: 0,
+      includesAutoUac: false,
+      approvalKeystrokeSent: false,
+      detail:
+        res.stage === 'awaiting_button'
+          ? 'Awaiting physical button confirmation'
+          : 'Typing HID keystrokes...',
+    };
+    addLog(
+      `Submitted quick_type (run ${res.runId}, appendEnter=${appendEnter}, allowMultiline=${allowMultiline}).`,
+      'info',
+    );
+  } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    els.quickTypeError.hidden = false;
+    els.quickTypeError.textContent = err.message;
+    addLog(`Quick Type rejected: ${err.message}`, 'error');
+  } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.submitting = false;
+    renderConnectionAndStatus();
+    renderRunState();
+    renderCatalog();
+    renderScriptRunner();
     updateEditorControls();
   }
 }
@@ -1382,6 +1891,22 @@ els.refreshBtn.addEventListener('click', handleRefreshClick);
 els.stopBtn.addEventListener('click', handleStopClick);
 els.testForm.addEventListener('submit', handleSubmitLabel);
 els.labelInput.addEventListener('input', updateLabelValidationUi);
+
+els.runnerForm.addEventListener('submit', handleSubmitCatalogScript);
+els.runnerAppendEnter.addEventListener('change', () => {
+  state.runnerAppendEnter = Boolean(els.runnerAppendEnter.checked);
+  state.runnerErrorText = '';
+  renderScriptRunner();
+});
+els.runnerAllowMultiline.addEventListener('change', () => {
+  state.runnerAllowMultiline = Boolean(els.runnerAllowMultiline.checked);
+  state.runnerErrorText = '';
+  renderScriptRunner();
+});
+
+els.quickTypeForm.addEventListener('submit', handleSubmitQuickType);
+els.quickTypeInput.addEventListener('input', updateQuickTypeUi);
+els.quickTypeAllowMultiline.addEventListener('change', updateQuickTypeUi);
 
 els.toggleEditModeBtn.addEventListener('click', handleToggleEditMode);
 els.loadFileBtn.addEventListener('click', () => loadFileIntoEditor(els.editorPathInput.value));

@@ -1,0 +1,12 @@
+{
+  "name": "System Info Snippet",
+  "description": "Read-only single-line diagnostic snippet that prints hostname and current user in the active window.",
+  "os": "any",
+  "mode": "hid_raw",
+  "openShell": "active_window",
+  "admin": false,
+  "autoApproveUac": false,
+  "keepOpen": false,
+  "confirmButton": true,
+  "params": []
+}

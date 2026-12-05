@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0b1117" />
     <meta
       name="description"
-      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 2: BLE_EDIT + 20B Baseline / Opt-In MTU)"
+      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 3: Script Runner, Quick Type, and BLE_EDIT)"
     />
     <title>LilyGO Script Army Knife</title>
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -22,7 +22,7 @@
           <div>
             <h1>ScriptKnife</h1>
             <p class="subtitle">
-              LILYGO T-Dongle-S3 • Milestone 2 (BLE_EDIT + 20B Baseline / Opt-In MTU)
+              LILYGO T-Dongle-S3 • Milestone 3 (Script Runner + BLE_EDIT)
             </p>
           </div>
         </div>
@@ -58,12 +58,181 @@
           <span id="run-progress-text" class="progress-text">0%</span>
         </div>
         <p id="run-detail" class="run-detail">Waiting for action.</p>
+        <div id="run-auto-uac-banner" class="banner banner-autouac" hidden>
+          <strong id="run-auto-uac-heading">Includes automatic UAC approval</strong>
+          <p id="run-auto-uac-text" class="small">
+            Requires a fresh physical button press on the dongle. The dongle cannot identify the UAC
+            dialog, verify which program requested elevation, or confirm that elevation succeeded.
+            Credential prompts still require the operator at the PC.
+          </p>
+        </div>
+        <p id="run-approval-note" class="callout callout-warn" hidden></p>
         <p id="run-outcome-note" class="callout callout-ok" hidden></p>
         <p class="safety-note">
           <strong>STOP semantics:</strong> STOP cancels further keystrokes from the dongle only (it
           cannot stop a script already running on the host). BLE disconnect also cancels any active
           or awaiting action and never replays on reconnect.
         </p>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>MicroSD Catalog</h2>
+          <span id="catalog-count" class="chip">0</span>
+        </div>
+        <p id="catalog-empty" class="muted">
+          Connect to browse scripts on the microSD card. Click Run to configure and queue a script,
+          or Open / Edit to inspect it in the editor.
+        </p>
+        <ul id="catalog-list" class="catalog-list"></ul>
+      </section>
+
+      <section id="script-runner-card" class="card">
+        <div class="card-header">
+          <h2>Run Catalog Script</h2>
+          <span class="chip">run_catalog_script</span>
+        </div>
+        <p id="runner-empty" class="muted">
+          Select a script from the MicroSD Catalog and click <strong>Run</strong> to configure
+          parameters, execution options, and review disclosures.
+        </p>
+
+        <form id="script-runner-form" class="stack" hidden novalidate>
+          <div class="runner-summary">
+            <div class="catalog-item-header">
+              <strong id="runner-script-name">--</strong>
+              <div class="catalog-tags">
+                <span id="runner-os-badge" class="chip">Any</span>
+                <span id="runner-mode-badge" class="chip">hid_raw</span>
+                <span id="runner-admin-badge" class="badge badge-warn" hidden>Admin</span>
+                <span id="runner-autouac-badge" class="badge badge-danger" hidden>Auto-UAC</span>
+              </div>
+            </div>
+            <div id="runner-script-filename" class="catalog-file">--</div>
+            <p id="runner-script-desc" class="catalog-desc muted"></p>
+          </div>
+
+          <div id="runner-auto-uac-banner" class="banner banner-autouac" hidden>
+            <strong id="runner-auto-uac-title">Includes automatic UAC approval</strong>
+            <p class="small">
+              Requires a fresh physical button press on the dongle. The dongle cannot identify the
+              UAC dialog, verify which program requested elevation, or confirm that elevation
+              succeeded. Credential prompts still require the operator at the PC.
+            </p>
+          </div>
+
+          <div id="runner-params-section" class="stack" hidden>
+            <span class="field-label">Script Parameters</span>
+            <div id="runner-params-container" class="stack"></div>
+          </div>
+
+          <div class="runner-options">
+            <label class="toggle-row" for="runner-append-enter">
+              <input id="runner-append-enter" type="checkbox" />
+              <span><strong>Press Enter after typing</strong> (<code>appendEnter</code>)</span>
+            </label>
+            <p id="runner-enter-hint" class="muted small">
+              Explicitly controls whether Enter is sent after typing (independent of
+              <code>keepOpen</code>).
+            </p>
+
+            <div id="runner-multiline-row" class="runner-option-sub" hidden>
+              <label class="toggle-row" for="runner-allow-multiline">
+                <input id="runner-allow-multiline" type="checkbox" />
+                <span><strong>Allow multiline</strong> (<code>allowMultiline</code>)</span>
+              </label>
+              <p class="muted small">
+                Applies to <code>hid_raw</code> snippets. Trailing newlines are stripped so they
+                never submit unexpectedly unless Press Enter is checked.
+              </p>
+            </div>
+          </div>
+
+          <p id="runner-error" class="field-error" hidden></p>
+          <button id="submit-runner-btn" type="submit" class="btn btn-primary" disabled>
+            Queue / Run Script
+          </button>
+        </form>
+      </section>
+
+      <section id="quick-type-card" class="card">
+        <div class="card-header">
+          <h2>Quick Type</h2>
+          <span class="chip">quick_type</span>
+        </div>
+        <p class="callout callout-info">
+          Types printable ASCII directly into the active window on the host PC. Never includes
+          automatic UAC approval.
+        </p>
+        <form id="quick-type-form" class="stack" novalidate>
+          <label for="quick-type-input" class="field-label">
+            Printable ASCII text (1–4096 bytes)
+          </label>
+          <textarea
+            id="quick-type-input"
+            name="text"
+            class="code-editor quick-type-editor"
+            rows="4"
+            spellcheck="false"
+            placeholder="Type printable ASCII text to send as HID keystrokes..."
+          ></textarea>
+          <div class="field-meta">
+            <span id="quick-type-counter" class="byte-counter">0 / 4096 ASCII bytes</span>
+          </div>
+
+          <div class="runner-options">
+            <label class="toggle-row" for="quick-type-append-enter">
+              <input id="quick-type-append-enter" type="checkbox" />
+              <span><strong>Press Enter after typing</strong> (<code>appendEnter</code>)</span>
+            </label>
+            <label class="toggle-row" for="quick-type-allow-multiline">
+              <input id="quick-type-allow-multiline" type="checkbox" />
+              <span><strong>Allow multiline</strong> (<code>allowMultiline</code>)</span>
+            </label>
+            <p class="muted small">
+              When multiline is enabled, trailing newlines are automatically stripped so they never
+              submit unexpectedly unless Press Enter is checked.
+            </p>
+          </div>
+
+          <p id="quick-type-error" class="field-error" hidden></p>
+          <button id="submit-quick-type-btn" type="submit" class="btn btn-primary" disabled>
+            Queue Quick Type
+          </button>
+        </form>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Test Label Smoke Action</h2>
+          <span class="chip">type_test_label</span>
+        </div>
+        <p class="callout callout-info">
+          Requires a fresh physical button press on the dongle; will NOT press Enter.
+        </p>
+        <form id="test-label-form" class="stack" novalidate>
+          <label for="test-label-input" class="field-label">
+            Single-line printable ASCII label (1–64 bytes)
+          </label>
+          <input
+            id="test-label-input"
+            name="label"
+            type="text"
+            maxlength="64"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="Hello-Dongle-01"
+            required
+          />
+          <div class="field-meta">
+            <span id="label-counter" class="muted">0 / 64 ASCII bytes</span>
+          </div>
+          <p id="label-error" class="field-error" hidden></p>
+          <button id="submit-label-btn" type="submit" class="btn btn-primary" disabled>
+            Queue Test Label (Confirm on Dongle)
+          </button>
+        </form>
       </section>
 
       <section id="edit-card" class="card card-wide">
@@ -186,50 +355,6 @@
             </div>
           </form>
         </details>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <h2>Test Label Smoke Action</h2>
-          <span class="chip">type_test_label</span>
-        </div>
-        <p class="callout callout-info">
-          Requires a fresh physical button press on the dongle; will NOT press Enter.
-        </p>
-        <form id="test-label-form" class="stack" novalidate>
-          <label for="test-label-input" class="field-label">
-            Single-line printable ASCII label (1–64 bytes)
-          </label>
-          <input
-            id="test-label-input"
-            name="label"
-            type="text"
-            maxlength="64"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-            placeholder="Hello-Dongle-01"
-            required
-          />
-          <div class="field-meta">
-            <span id="label-counter" class="muted">0 / 64 ASCII bytes</span>
-          </div>
-          <p id="label-error" class="field-error" hidden></p>
-          <button id="submit-label-btn" type="submit" class="btn btn-primary" disabled>
-            Queue Test Label (Confirm on Dongle)
-          </button>
-        </form>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <h2>MicroSD Catalog</h2>
-          <span id="catalog-count" class="chip">0</span>
-        </div>
-        <p id="catalog-empty" class="muted">
-          Connect to browse scripts on the microSD card. Click any script to open in the editor.
-        </p>
-        <ul id="catalog-list" class="catalog-list"></ul>
       </section>
 
       <section class="card card-wide">

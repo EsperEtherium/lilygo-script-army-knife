@@ -1,5 +1,6 @@
 import json
 import re
+import subprocess
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -145,11 +146,163 @@ class ProjectArtifactsTest(unittest.TestCase):
             "MAX_WIRE_MESSAGE_BYTES_M2",
             "MAX_EDITABLE_FILE_BYTES",
             "BLE_REASSEMBLY_TIMEOUT_MS",
+            "MAX_QUICK_TYPE_BYTES",
             "MAX_TEST_LABEL_BYTES",
         ):
             val = extract_cpp_int(sym)
             m = re.search(rf"\bexport\s+const\s+{sym}\s*=\s*{val}\b", js_text)
             self.assertIsNotNone(m, f"Expected export const {sym} = {val} in pwa/ble-protocol.js")
+
+    def test_pwa_milestone3_disclosures_and_safe_dom_practices(self) -> None:
+        html = (PWA_DIR / "index.html").read_text(encoding="utf-8")
+        app_js = (PWA_DIR / "app.js").read_text(encoding="utf-8")
+        sw_js = (PWA_DIR / "sw.js").read_text(encoding="utf-8")
+        combined = f"{html}\n{app_js}"
+
+        # Required Rev 2 opt-in auto-UAC and separated approval keystroke phrasing
+        self.assertIn("Includes automatic UAC approval", combined)
+        self.assertIn("Approval keystroke sent", combined)
+        self.assertIn("HID reports sent", combined)
+        self.assertIn("cannot identify the UAC", combined)
+        self.assertIn("Milestone 3", html)
+        self.assertIn("scriptknife-pwa-m3-v1", sw_js)
+
+        # Ensure zero innerHTML usage in app.js
+        self.assertNotIn("innerHTML", app_js)
+
+    def test_powershell_scripts_ast_and_sidecar_param_parity(self) -> None:
+        scripts_dir = SD_TEMPLATE_DIR / "scripts"
+        ps1_files = sorted(scripts_dir.glob("*.ps1"))
+        self.assertGreater(len(ps1_files), 0, "Expected at least one .ps1 script in sd-template/scripts/")
+
+        expected_sidecar_keys = {
+            "name",
+            "description",
+            "os",
+            "mode",
+            "openShell",
+            "admin",
+            "autoApproveUac",
+            "keepOpen",
+            "confirmButton",
+            "params",
+        }
+
+        for ps1_path in ps1_files:
+            # Parse with real Windows PowerShell AST parser and extract declared param(...) names
+            ps_cmd = (
+                "$tokens = $null; $errors = $null; "
+                f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{str(ps1_path)}', [ref]$tokens, [ref]$errors); "
+                "$paramNames = @(); "
+                "if ($ast.ParamBlock -ne $null) { "
+                "  $paramNames = @($ast.ParamBlock.Parameters | ForEach-Object { $_.Name.VariablePath.UserPath }) "
+                "}; "
+                "@{ errorCount = $errors.Count; errors = @($errors | ForEach-Object { $_.Message }); params = $paramNames } | ConvertTo-Json -Compress"
+            )
+            proc = subprocess.run(
+                ["powershell", "-NoLogo", "-NoProfile", "-Command", ps_cmd],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"PowerShell AST check command failed for {ps1_path.name}: {proc.stderr}",
+            )
+            parsed = json.loads(proc.stdout.strip())
+            self.assertEqual(
+                parsed["errorCount"],
+                0,
+                f"PowerShell syntax errors in {ps1_path.name}: {parsed.get('errors')}",
+            )
+
+            ast_params = parsed.get("params") or []
+            if isinstance(ast_params, str):
+                ast_params = [ast_params]
+
+            sidecar_path = ps1_path.with_suffix(".json")
+            self.assertTrue(sidecar_path.is_file(), f"Missing sidecar for {ps1_path.name}")
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(sidecar.keys()), expected_sidecar_keys)
+            sidecar_param_names = [p["name"] for p in sidecar["params"]]
+            self.assertEqual(
+                ast_params,
+                sidecar_param_names,
+                f"Param parity mismatch between {ps1_path.name} ({ast_params}) and {sidecar_path.name} ({sidecar_param_names})",
+            )
+
+    def test_milestone3a_diagnostic_starter_scripts_and_sh_limits(self) -> None:
+        scripts_dir = SD_TEMPLATE_DIR / "scripts"
+        expected_sidecar_keys = {
+            "name",
+            "description",
+            "os",
+            "mode",
+            "openShell",
+            "admin",
+            "autoApproveUac",
+            "keepOpen",
+            "confirmButton",
+            "params",
+        }
+
+        required_m3a = [
+            ("win-net-diag.ps1", "windows", "drive", "run_dialog", True),
+            ("linux-net-diag.sh", "linux", "hid_b64", "terminal_shortcut", True),
+            ("snippet-sysinfo.txt", "any", "hid_raw", "active_window", False),
+        ]
+        for filename, exp_os, exp_mode, exp_shell, exp_keep_open in required_m3a:
+            script_path = scripts_dir / filename
+            sidecar_path = script_path.with_suffix(".json")
+            self.assertTrue(script_path.is_file(), f"Missing M3a script: {filename}")
+            self.assertTrue(sidecar_path.is_file(), f"Missing M3a sidecar: {sidecar_path.name}")
+
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(sidecar.keys()), expected_sidecar_keys)
+            self.assertEqual(sidecar["os"], exp_os)
+            self.assertEqual(sidecar["mode"], exp_mode)
+            self.assertEqual(sidecar["openShell"], exp_shell)
+            self.assertIs(sidecar["admin"], False, f"M3a diagnostic {filename} must have admin=false")
+            self.assertIs(
+                sidecar["autoApproveUac"],
+                False,
+                f"M3a diagnostic {filename} must have autoApproveUac=false",
+            )
+            self.assertIs(sidecar["keepOpen"], exp_keep_open)
+            self.assertIs(sidecar["confirmButton"], True)
+
+        # Verify every .sh script in sd-template/scripts/ is <= 4096 bytes, LF-only, with valid sidecar
+        sh_files = sorted(scripts_dir.glob("*.sh"))
+        self.assertGreater(len(sh_files), 0, "Expected at least one .sh script in sd-template/scripts/")
+        for sh_path in sh_files:
+            raw = sh_path.read_bytes()
+            self.assertGreater(len(raw), 0, f"{sh_path.name} must not be empty")
+            self.assertLessEqual(
+                len(raw),
+                4096,
+                f"{sh_path.name} ({len(raw)} B) exceeds 4096-byte hid_b64 limit",
+            )
+            self.assertNotIn(b"\r", raw, f"{sh_path.name} must use LF line endings")
+            sidecar_path = sh_path.with_suffix(".json")
+            self.assertTrue(sidecar_path.is_file(), f"Missing sidecar for {sh_path.name}")
+            sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            self.assertEqual(set(sidecar.keys()), expected_sidecar_keys)
+            text = raw.decode("utf-8")
+            for param in sidecar["params"]:
+                self.assertIn(
+                    param["name"],
+                    text,
+                    f"Declared parameter {param['name']} not referenced in {sh_path.name}",
+                )
+
+        # Verify snippet-sysinfo.txt is single-line printable ASCII (compatible with allowMultiline=false)
+        snippet_raw = (scripts_dir / "snippet-sysinfo.txt").read_bytes()
+        self.assertGreater(len(snippet_raw), 0)
+        self.assertLessEqual(len(snippet_raw), 4096)
+        for b in snippet_raw:
+            self.assertGreaterEqual(b, 0x20, "snippet-sysinfo.txt must be single-line printable ASCII")
+            self.assertLessEqual(b, 0x7E, "snippet-sysinfo.txt must be single-line printable ASCII")
 
     def test_sd_template_json_schemas(self) -> None:
         marker_path = SD_TEMPLATE_DIR / ".scriptknife-media.json"
