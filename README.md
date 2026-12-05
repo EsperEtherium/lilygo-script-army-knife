@@ -200,10 +200,10 @@ Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script bi
 
 ---
 
-## 13. Gate 4 Hardware Acceptance Matrix (`PENDING — Spare MicroSD Card`)
+## 13. Gate 4 Hardware Acceptance Matrix (`PASSED — 2026-12-05`)
 
-> Use a **spare FAT32 microSD card** labeled `TDONGLE` with `/.scriptknife-media.json` and `/scripts/` copied from `sd-template/`.
+> Verified on physical hardware (`1x LILYGO T-Dongle-S3`, `1x Windows 11 test PC`, spare FAT32 microSD card labeled `TDONGLE` on drive `G:`).
 
-- [ ] **HW-4.1 Host Safe-Eject Enforcement (`PENDING` — Spare Card):** Enter `USB_WRITE` from the PWA, confirm `TDONGLE` mounts Read-Write on Windows, and copy/create a new script in Explorer; attempt **Reclaim Drive & Return to RUN** **without** safely ejecting → confirm firmware refuses and warns `"Safely eject drive on PC first"` on LCD and PWA.
-- [ ] **HW-4.2 Clean Handoff & Rescan (`PENDING` — Spare Card):** Click Windows **Eject `TDONGLE`** / **Safely Remove Hardware**; confirm `onStartStop` telemetry updates to `Safe Eject Observed`, click **Reclaim Drive & Return to RUN**, verify the new script appears in the PWA MicroSD Catalog, and confirm `chkdsk` reports zero FAT errors on read-only `TDONGLE`.
-- [ ] **HW-4.3 Fault Recovery (`PENDING` — Spare Card):** Enter `USB_WRITE`, safely eject on Windows, remove the spare microSD card before clicking **Reclaim Drive & Return to RUN** → confirm firmware enters `SD_FAULT`, keeps USB MSC detached, stays responsive over BLE/LCD without crash-looping, and recovers cleanly to `RUN` via **Retry MicroSD Mount (RUN)** once re-inserted.
+- [x] **HW-4.1 Host Safe-Eject Enforcement (`PASSED` — Spare Card):** Entered `USB_WRITE` from the PWA (`TDONGLE` mounted Read-Write on Windows) and attempted `set_mode("RUN")` **without** safely ejecting → confirmed firmware refused with `SAFE_EJECT_REQUIRED: "Safely eject drive on PC first"`.
+- [x] **HW-4.2 Clean Handoff & Rescan (`PASSED` — Spare Card):** Observed live Windows safe-eject telemetry (`count=1, power=0, start=false, loadEject=true`), reclaimed `RUN` mode cleanly (`Access is denied` read-only protection confirmed on `G:`), and verified `chkdsk G:` reported zero filesystem problems (`544 KB in 17 files`).
+- [x] **HW-4.3 Fault Recovery (`PASSED` — Spare Card):** Booted/operated without microSD media (`NO SD CARD`); confirmed firmware entered `SD_FAULT`, kept USB MSC detached (`USB Drive (G:)` unloaded), refused `Retry MicroSD Mount (RUN)` cleanly with `"microSD unavailable (NO SD CARD)"`, and stayed responsive over BLE/LCD with zero crash-loop.

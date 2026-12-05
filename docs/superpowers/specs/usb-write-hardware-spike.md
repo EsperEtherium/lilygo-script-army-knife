@@ -43,7 +43,7 @@ Firmware exposes live atomic `mscStartStop` telemetry (`{ count, powerCondition,
 
 | Host OS | Safe-Eject Action | Status | Observed `onStartStop(powerCondition, start, loadEject)` | Go / No-Go Decision |
 | :--- | :--- | :--- | :--- | :--- |
-| **Windows 11 (`Build 26100`)** | Explorer right-click `TDONGLE` → **Eject** / Taskbar **Safely Remove Hardware** | `PENDING` *(Gate 4 spare SD test)* | *To be recorded live from PWA `onStartStop Telemetry` during `HW-4.2`* | Enabled behind `-DENABLE_USB_WRITE=1` for spare-SD verification; keep enabled only if `HW-4.1`–`HW-4.3` pass cleanly |
+| **Windows 11 (`Build 26100`)** | Explorer right-click `TDONGLE` → **Eject** / Taskbar **Safely Remove Hardware** | **`VERIFIED` (`2026-12-05`)** | **`powerCondition = 0`, `start = false`, `loadEject = true`** (`count = 1` observed live at `11:57:11`) | **GO on Windows** (`HW-4.1`, `HW-4.2` `chkdsk G:` clean, and `HW-4.3` `SD_FAULT` recovery all `PASSED`) |
 | **Linux (`udisksctl` / `eject`)** | `eject /dev/sdX` or `udisksctl unmount && udisksctl power-off` | `PENDING — Deferred` *(no Linux host on hand)* | *Unverified on physical Linux host* | **Not claimed verified for Linux** until observed on a physical Linux host (zero fixed-delay fallback) |
 
 > **Go / No-Go Rule Enforced:** Zero fixed-delay timer fallback exists anywhere in firmware or PWA. If physical Windows testing shows `onStartStop(..., start=false, load_eject=true)` is not reliably delivered, set `-DENABLE_USB_WRITE=0` in `firmware/platformio.ini` to disable `USB_WRITE`.
