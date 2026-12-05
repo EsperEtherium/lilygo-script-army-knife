@@ -1,5 +1,6 @@
 #include "storage_manager.h"
 
+#include <Arduino.h>
 #include <SD_MMC.h>
 #include <ff.h>
 #include <diskio.h>
@@ -8,8 +9,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <vector>
 
 #include "board_pins.h"
+#include "file_codec.h"
 #include "sak_constants.h"
 
 namespace {
@@ -17,8 +20,96 @@ namespace {
 constexpr const char* kSdMountPoint = "/sdcard";
 constexpr const char* kConfigPath = "/config.json";
 constexpr const char* kScriptsDir = "/scripts";
+constexpr const char* kScriptsPrefix = "/scripts/";
+constexpr size_t kScriptsPrefixLen = 9;
+constexpr const char* kWriteProbePath = "/.ble_edit_probe.tmp";
 constexpr size_t kMaxCatalogEntries = 128;
 constexpr uint16_t kExpectedSectorBytes = 512;
+constexpr uint32_t kMscDrainTimeoutMs = 2000;
+
+bool endsWith(const std::string& text, const char* suffix) {
+  const size_t suffixLen = std::strlen(suffix);
+  return text.size() >= suffixLen &&
+         text.compare(text.size() - suffixLen, suffixLen, suffix) == 0;
+}
+
+bool waitForMscDrain(const ModeController& modeCtrl, uint32_t timeoutMs) {
+  const uint32_t startMs = static_cast<uint32_t>(millis());
+  while (!modeCtrl.canCompleteDrain()) {
+    if (static_cast<uint32_t>(millis() - startMs) >= timeoutMs) {
+      return false;
+    }
+    delay(1);
+  }
+  return true;
+}
+
+std::string joinDirPath(const char* dirPath, const std::string& name) {
+  if (std::strcmp(dirPath, "/") == 0) {
+    return "/" + name;
+  }
+  return std::string(dirPath) + "/" + name;
+}
+
+void cleanDirTempAndBackupFiles(const char* dirPath) {
+  if (dirPath == nullptr || !SD_MMC.exists(dirPath)) {
+    return;
+  }
+  File dir = SD_MMC.open(dirPath, FILE_READ);
+  if (!dir || !dir.isDirectory()) {
+    if (dir) {
+      dir.close();
+    }
+    return;
+  }
+
+  std::vector<std::string> tmpFiles;
+  std::vector<std::string> bakFiles;
+  while (true) {
+    File entry = dir.openNextFile(FILE_READ);
+    if (!entry) {
+      break;
+    }
+    const bool isDir = entry.isDirectory();
+    const char* rawName = entry.name();
+    std::string base;
+    if (rawName != nullptr) {
+      const std::string full(rawName);
+      const size_t slash = full.find_last_of('/');
+      base = (slash != std::string::npos) ? full.substr(slash + 1U) : full;
+    }
+    entry.close();
+
+    if (isDir || base.empty()) {
+      continue;
+    }
+    if (endsWith(base, ".tmp")) {
+      tmpFiles.push_back(base);
+    } else if (endsWith(base, ".bak")) {
+      bakFiles.push_back(base);
+    }
+  }
+  dir.close();
+
+  for (const std::string& name : tmpFiles) {
+    const std::string fullPath = joinDirPath(dirPath, name);
+    (void)SD_MMC.remove(fullPath.c_str());
+  }
+
+  for (const std::string& name : bakFiles) {
+    const std::string bakPath = joinDirPath(dirPath, name);
+    const std::string origName = name.substr(0, name.size() - 4U);
+    if (!origName.empty()) {
+      const std::string origPath = joinDirPath(dirPath, origName);
+      if (!SD_MMC.exists(origPath.c_str())) {
+        if (SD_MMC.rename(bakPath.c_str(), origPath.c_str())) {
+          continue;
+        }
+      }
+    }
+    (void)SD_MMC.remove(bakPath.c_str());
+  }
+}
 
 // RAII guard ensuring every USBMSC read callback checks ModeController admission
 // and releases inFlightMscCallbacks on every return path.
@@ -163,43 +254,34 @@ extern "C" bool tud_msc_is_writable_cb(uint8_t /*lun*/) {
   return false;
 }
 
-bool StorageManager::begin(ModeController& modeCtrl) {
-  s_instance_ = this;
-  modeCtrl_ = &modeCtrl;
-  sdHealthy_.store(false, std::memory_order_release);
-  mscAttached_.store(false, std::memory_order_release);
+bool StorageManager::mountSdAndVerifyGeometry(const char*& outFaultLabel) {
+  outFaultLabel = "SD UNREADABLE";
   sectorSize_ = 0;
   sectorCount_ = 0;
   pdrv_ = 0;
-  config_ = defaultAppConfig();
-  catalog_.clear();
-  msc_.vendorID("LILYGO");
-  msc_.productID("ScriptKnife RO");
-  msc_.productRevision("1.0");
-  msc_.mediaPresent(false);
 
   if (!SD_MMC.setPins(PIN_SD_CLK, PIN_SD_CMD, PIN_SD_D0, PIN_SD_D1, PIN_SD_D2, PIN_SD_D3)) {
-    enterSdFault("SD UNREADABLE");
+    outFaultLabel = "SD UNREADABLE";
     return false;
   }
 
   if (!SD_MMC.begin(kSdMountPoint, false /* mode1bit */, false /* format_if_mount_failed */)) {
     const bool cardPresent = probePhysicalSdCardPresent();
-    enterSdFault(cardPresent ? "SD UNREADABLE" : "NO SD CARD");
+    outFaultLabel = cardPresent ? "SD UNREADABLE" : "NO SD CARD";
     return false;
   }
 
   const sdcard_type_t cardType = SD_MMC.cardType();
   if (cardType == CARD_NONE) {
     SD_MMC.end();
-    enterSdFault("NO SD CARD");
+    outFaultLabel = "NO SD CARD";
     return false;
   }
 
   const uint64_t cardBytes = SD_MMC.cardSize();
   if (cardBytes == 0) {
     SD_MMC.end();
-    enterSdFault("SD UNREADABLE");
+    outFaultLabel = "SD UNREADABLE";
     return false;
   }
 
@@ -209,7 +291,7 @@ bool StorageManager::begin(ModeController& modeCtrl) {
       root.close();
     }
     SD_MMC.end();
-    enterSdFault("SD UNREADABLE");
+    outFaultLabel = "SD UNREADABLE";
     return false;
   }
   root.close();
@@ -226,12 +308,40 @@ bool StorageManager::begin(ModeController& modeCtrl) {
       probedSectorCount == 0 ||
       (static_cast<uint64_t>(probedSectorCount) * probedSectorSize) != cardBytes) {
     SD_MMC.end();
-    enterSdFault("SD UNREADABLE");
+    outFaultLabel = "SD UNREADABLE";
     return false;
   }
 
   sectorSize_ = static_cast<uint16_t>(probedSectorSize);
   sectorCount_ = static_cast<uint32_t>(probedSectorCount);
+  return true;
+}
+
+void StorageManager::cleanStaleTempAndBackupFiles() {
+  cleanDirTempAndBackupFiles("/");
+  cleanDirTempAndBackupFiles(kScriptsDir);
+}
+
+bool StorageManager::begin(ModeController& modeCtrl) {
+  s_instance_ = this;
+  modeCtrl_ = &modeCtrl;
+  sdHealthy_.store(false, std::memory_order_release);
+  mscAttached_.store(false, std::memory_order_release);
+  sectorSize_ = 0;
+  sectorCount_ = 0;
+  pdrv_ = 0;
+  config_ = defaultAppConfig();
+  catalog_.clear();
+  msc_.vendorID("LILYGO");
+  msc_.productID("ScriptKnife RO");
+  msc_.productRevision("1.0");
+  msc_.mediaPresent(false);
+
+  const char* faultLabel = "SD UNREADABLE";
+  if (!mountSdAndVerifyGeometry(faultLabel)) {
+    enterSdFault(faultLabel);
+    return false;
+  }
 
   loadConfig();
   scanCatalog();
@@ -245,6 +355,387 @@ bool StorageManager::begin(ModeController& modeCtrl) {
   sdHealthy_.store(true, std::memory_order_release);
   sdStatusText_ = "OK";
   return true;
+}
+
+bool StorageManager::enterBleEdit(ModeController& modeCtrl,
+                                  bool isRunActive,
+                                  std::string& err) {
+  err.clear();
+  modeCtrl_ = &modeCtrl;
+
+  if (!sdHealthy()) {
+    err = "microSD unavailable";
+    return false;
+  }
+
+  if (!modeCtrl.beginTransition(DeviceMode::BleEdit, isRunActive, err)) {
+    return false;
+  }
+
+  // Block and detach host USB MSC, then drain any in-flight callbacks to 0.
+  mscAttached_.store(false, std::memory_order_release);
+  msc_.mediaPresent(false);
+
+  if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("MSC DRAIN TIMEOUT");
+    err = "Timed out draining USB MSC callbacks";
+    return false;
+  }
+
+  if (!SD_MMC.exists(kScriptsDir)) {
+    if (!SD_MMC.mkdir(kScriptsDir)) {
+      (void)modeCtrl.commitTransition(false);
+      enterSdFault("SD UNREADABLE");
+      err = "Failed to create /scripts directory";
+      return false;
+    }
+  }
+
+  cleanStaleTempAndBackupFiles();
+
+  // Verify SD card is still present, readable, and writable.
+  bool writable = false;
+  if (SD_MMC.cardType() != CARD_NONE) {
+    File root = SD_MMC.open("/", FILE_READ);
+    const bool rootOk = static_cast<bool>(root) && root.isDirectory();
+    if (root) {
+      root.close();
+    }
+    if (rootOk) {
+      if (SD_MMC.exists(kWriteProbePath)) {
+        (void)SD_MMC.remove(kWriteProbePath);
+      }
+      File probe = SD_MMC.open(kWriteProbePath, FILE_WRITE);
+      if (probe) {
+        const uint8_t b = 0x5A;
+        const size_t wrote = probe.write(&b, 1);
+        probe.flush();
+        probe.close();
+        (void)SD_MMC.remove(kWriteProbePath);
+        writable = (wrote == 1U);
+      }
+    }
+  }
+
+  if (!writable) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD UNREADABLE");
+    err = "microSD card is unreadable or write-protected";
+    return false;
+  }
+
+  if (!modeCtrl.commitTransition(true)) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD UNREADABLE");
+    err = "Failed to commit BLE_EDIT transition";
+    return false;
+  }
+
+  return true;
+}
+
+bool StorageManager::exitBleEditToRun(ModeController& modeCtrl,
+                                      bool isRunActive,
+                                      std::string& err) {
+  err.clear();
+  modeCtrl_ = &modeCtrl;
+
+  if (!modeCtrl.isTransitioning()) {
+    if (!modeCtrl.beginTransition(DeviceMode::Run, isRunActive, err)) {
+      return false;
+    }
+  } else if (modeCtrl.targetMode() != DeviceMode::Run) {
+    err = "Mode transition already in progress";
+    return false;
+  }
+
+  mscAttached_.store(false, std::memory_order_release);
+  msc_.mediaPresent(false);
+
+  if (!waitForMscDrain(modeCtrl, kMscDrainTimeoutMs)) {
+    SD_MMC.end();
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("MSC DRAIN TIMEOUT");
+    err = "Timed out draining USB MSC callbacks";
+    return false;
+  }
+
+  if (SD_MMC.cardType() != CARD_NONE) {
+    cleanStaleTempAndBackupFiles();
+  }
+
+  // Flush and cleanly remount SD_MMC so host USB MSC sees committed FAT sectors.
+  sdHealthy_.store(false, std::memory_order_release);
+  SD_MMC.end();
+
+  const char* faultLabel = "SD REMOUNT FAILED";
+  if (!mountSdAndVerifyGeometry(faultLabel)) {
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to remount microSD card";
+    return false;
+  }
+
+  loadConfig();
+  scanCatalog();
+
+  if (!attachReadOnlyMsc()) {
+    SD_MMC.end();
+    (void)modeCtrl.commitTransition(false);
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to re-attach read-only USB MSC";
+    return false;
+  }
+
+  sdHealthy_.store(true, std::memory_order_release);
+  sdStatusText_ = "OK";
+
+  if (!modeCtrl.commitTransition(true)) {
+    SD_MMC.end();
+    enterSdFault("SD REMOUNT FAILED");
+    err = "Failed to publish RUN mode";
+    return false;
+  }
+
+  return true;
+}
+
+bool StorageManager::readEditableFile(const std::string& path,
+                                      std::string& outRaw,
+                                      std::string& outErrCode,
+                                      std::string& outErrMsg) const {
+  outRaw.clear();
+  outErrCode.clear();
+  outErrMsg.clear();
+
+  if (!sdHealthy()) {
+    outErrCode = "SD_UNAVAILABLE";
+    outErrMsg = "microSD unavailable";
+    return false;
+  }
+  if (!isSafeEditablePath(path)) {
+    outErrCode = "INVALID_PATH";
+    outErrMsg = "Path is not editable";
+    return false;
+  }
+  if (!SD_MMC.exists(path.c_str())) {
+    outErrCode = "FILE_NOT_FOUND";
+    outErrMsg = "File not found: " + path;
+    return false;
+  }
+
+  File file = SD_MMC.open(path.c_str(), FILE_READ);
+  if (!file || file.isDirectory()) {
+    if (file) {
+      file.close();
+    }
+    outErrCode = "FILE_NOT_FOUND";
+    outErrMsg = "File not found: " + path;
+    return false;
+  }
+
+  const size_t size = file.size();
+  if (size > MAX_EDITABLE_FILE_BYTES) {
+    file.close();
+    outErrCode = "FILE_TOO_LARGE";
+    outErrMsg = "File exceeds 12288-byte editable limit";
+    return false;
+  }
+
+  outRaw.resize(size);
+  size_t totalRead = 0;
+  while (totalRead < size) {
+    const size_t chunk = file.read(
+        reinterpret_cast<uint8_t*>(outRaw.data() + totalRead), size - totalRead);
+    if (chunk == 0U) {
+      file.close();
+      outRaw.clear();
+      outErrCode = "IO_ERROR";
+      outErrMsg = "Failed to read file from microSD";
+      return false;
+    }
+    totalRead += chunk;
+  }
+  file.close();
+  return true;
+}
+
+bool StorageManager::writeFileAtomic(const std::string& path,
+                                     const std::string& rawBytes,
+                                     std::string& outErrCode,
+                                     std::string& outErrMsg) {
+  outErrCode.clear();
+  outErrMsg.clear();
+
+  if (!sdHealthy()) {
+    outErrCode = "SD_UNAVAILABLE";
+    outErrMsg = "microSD unavailable";
+    return false;
+  }
+  if (!isSafeEditablePath(path)) {
+    outErrCode = "INVALID_PATH";
+    outErrMsg = "Path is not editable";
+    return false;
+  }
+  if (rawBytes.size() > MAX_EDITABLE_FILE_BYTES) {
+    outErrCode = "FILE_TOO_LARGE";
+    outErrMsg = "File exceeds 12288-byte editable limit";
+    return false;
+  }
+
+  if (path == kConfigPath) {
+    AppConfig parsedCfg{};
+    std::string parseErr;
+    if (!parseAppConfigJson(rawBytes, parsedCfg, parseErr)) {
+      outErrCode = "INVALID_CONFIG";
+      outErrMsg = parseErr.empty() ? "Invalid config JSON" : parseErr;
+      return false;
+    }
+  }
+
+  if (path.size() > kScriptsPrefixLen &&
+      path.compare(0, kScriptsPrefixLen, kScriptsPrefix) == 0 &&
+      !SD_MMC.exists(kScriptsDir)) {
+    if (!SD_MMC.mkdir(kScriptsDir)) {
+      outErrCode = "IO_ERROR";
+      outErrMsg = "Failed to create /scripts directory";
+      return false;
+    }
+  }
+
+  const std::string tmpPath = path + ".tmp";
+  const std::string bakPath = path + ".bak";
+
+  // 1. Remove any stale temporary file.
+  if (SD_MMC.exists(tmpPath.c_str())) {
+    (void)SD_MMC.remove(tmpPath.c_str());
+  }
+
+  // 2. Write complete payload to <path>.tmp, flush, and close.
+  {
+    File tmpFile = SD_MMC.open(tmpPath.c_str(), FILE_WRITE);
+    if (!tmpFile) {
+      outErrCode = "IO_ERROR";
+      outErrMsg = "Failed to create temporary file";
+      return false;
+    }
+
+    size_t totalWritten = 0;
+    while (totalWritten < rawBytes.size()) {
+      const size_t written = tmpFile.write(
+          reinterpret_cast<const uint8_t*>(rawBytes.data() + totalWritten),
+          rawBytes.size() - totalWritten);
+      if (written == 0U) {
+        tmpFile.close();
+        (void)SD_MMC.remove(tmpPath.c_str());
+        outErrCode = "IO_ERROR";
+        outErrMsg = "Short write to temporary file";
+        return false;
+      }
+      totalWritten += written;
+    }
+    tmpFile.flush();
+    tmpFile.close();
+  }
+
+  // 3. Re-open <path>.tmp and verify byte count matches.
+  {
+    File verifyFile = SD_MMC.open(tmpPath.c_str(), FILE_READ);
+    const bool sizeOk = static_cast<bool>(verifyFile) &&
+                        !verifyFile.isDirectory() &&
+                        verifyFile.size() == rawBytes.size();
+    if (verifyFile) {
+      verifyFile.close();
+    }
+    if (!sizeOk) {
+      (void)SD_MMC.remove(tmpPath.c_str());
+      outErrCode = "IO_ERROR";
+      outErrMsg = "Temporary file size verification failed";
+      return false;
+    }
+  }
+
+  // 4. Stage existing target to <path>.bak (FatFs rename fails if destination exists).
+  bool movedOriginalToBak = false;
+  if (SD_MMC.exists(path.c_str())) {
+    if (SD_MMC.exists(bakPath.c_str())) {
+      (void)SD_MMC.remove(bakPath.c_str());
+    }
+    if (!SD_MMC.rename(path.c_str(), bakPath.c_str())) {
+      (void)SD_MMC.remove(tmpPath.c_str());
+      outErrCode = "IO_ERROR";
+      outErrMsg = "Failed to stage backup file";
+      return false;
+    }
+    movedOriginalToBak = true;
+  }
+
+  // 5. Atomically rename <path>.tmp -> <path>, rolling back <path>.bak on failure.
+  if (!SD_MMC.rename(tmpPath.c_str(), path.c_str())) {
+    if (movedOriginalToBak) {
+      (void)SD_MMC.rename(bakPath.c_str(), path.c_str());
+    }
+    (void)SD_MMC.remove(tmpPath.c_str());
+    outErrCode = "IO_ERROR";
+    outErrMsg = "Failed to commit temporary file";
+    return false;
+  }
+
+  // 6. Clean up <path>.bak after successful commit.
+  if (movedOriginalToBak && SD_MMC.exists(bakPath.c_str())) {
+    (void)SD_MMC.remove(bakPath.c_str());
+  }
+
+  if (path == kConfigPath) {
+    loadConfig();
+  } else {
+    scanCatalog();
+  }
+  return true;
+}
+
+bool StorageManager::deleteFileSafe(const std::string& path,
+                                    std::string& outErrCode,
+                                    std::string& outErrMsg) {
+  outErrCode.clear();
+  outErrMsg.clear();
+
+  if (!sdHealthy()) {
+    outErrCode = "SD_UNAVAILABLE";
+    outErrMsg = "microSD unavailable";
+    return false;
+  }
+  if (path == kConfigPath || path == MEDIA_MARKER_PATH) {
+    outErrCode = "PROTECTED_PATH";
+    outErrMsg = "Protected system file cannot be deleted";
+    return false;
+  }
+  if (!isDeletablePath(path)) {
+    outErrCode = "INVALID_PATH";
+    outErrMsg = "Path is not deletable";
+    return false;
+  }
+  if (!SD_MMC.exists(path.c_str())) {
+    outErrCode = "FILE_NOT_FOUND";
+    outErrMsg = "File not found: " + path;
+    return false;
+  }
+  if (!SD_MMC.remove(path.c_str())) {
+    outErrCode = "IO_ERROR";
+    outErrMsg = "Failed to delete file";
+    return false;
+  }
+
+  scanCatalog();
+  return true;
+}
+
+bool StorageManager::saveConfigAtomic(const AppConfig& cfg,
+                                      std::string& outErrCode,
+                                      std::string& outErrMsg) {
+  const std::string json = serializeAppConfigJson(cfg);
+  return writeFileAtomic(kConfigPath, json, outErrCode, outErrMsg);
 }
 
 void StorageManager::enterSdFault(const char* statusText) {

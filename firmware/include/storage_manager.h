@@ -11,10 +11,11 @@
 #include "mode_controller.h"
 #include "script_catalog.h"
 
-// Milestone 1 read-only microSD + USBMSC storage manager.
+// Milestone 1/2 microSD + USBMSC storage manager.
 // Mounts 4-bit SD_MMC on verified T-Dongle-S3 pins, loads /config.json and
-// /scripts/ catalog, and exposes strictly read-only USB Mass Storage guarded
-// by ModeController::tryEnterMscCallback() / exitMscCallback().
+// /scripts/ catalog, exposes strictly read-only USB Mass Storage in RUN mode
+// guarded by ModeController::tryEnterMscCallback() / exitMscCallback(), and
+// provides atomic BLE_EDIT transitions, writes, deletes, and disconnect recovery.
 class StorageManager {
  public:
   StorageManager() = default;
@@ -27,6 +28,27 @@ class StorageManager {
   // detached, retains defaultAppConfig(), and returns false without crashing.
   bool begin(ModeController& modeCtrl);
 
+  bool enterBleEdit(ModeController& modeCtrl, bool isRunActive, std::string& err);
+  bool exitBleEditToRun(ModeController& modeCtrl, bool isRunActive, std::string& err);
+
+  bool readEditableFile(const std::string& path,
+                        std::string& outRaw,
+                        std::string& outErrCode,
+                        std::string& outErrMsg) const;
+
+  bool writeFileAtomic(const std::string& path,
+                       const std::string& rawBytes,
+                       std::string& outErrCode,
+                       std::string& outErrMsg);
+
+  bool deleteFileSafe(const std::string& path,
+                      std::string& outErrCode,
+                      std::string& outErrMsg);
+
+  bool saveConfigAtomic(const AppConfig& cfg,
+                        std::string& outErrCode,
+                        std::string& outErrMsg);
+
   bool sdHealthy() const { return sdHealthy_.load(std::memory_order_acquire); }
   const std::string& sdStatusText() const { return sdStatusText_; }
   const AppConfig& config() const { return config_; }
@@ -34,6 +56,8 @@ class StorageManager {
   bool isMscAttached() const { return mscAttached_.load(std::memory_order_acquire); }
 
  private:
+  bool mountSdAndVerifyGeometry(const char*& outFaultLabel);
+  void cleanStaleTempAndBackupFiles();
   void enterSdFault(const char* statusText);
   void loadConfig();
   void scanCatalog();

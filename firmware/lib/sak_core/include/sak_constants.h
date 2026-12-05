@@ -12,6 +12,7 @@ inline constexpr const char* BLE_CHAR_RX_UUID = "4f9a0003-7c3b-4e82-9a1d-5b6c7d8
 
 inline constexpr size_t BLE_FRAME_HEADER_BYTES = 4;
 inline constexpr size_t BLE_BASELINE_CHUNK_BYTES = 20;
+inline constexpr size_t BLE_MAX_NEGOTIATED_CHUNK_BYTES = 180;
 inline constexpr uint8_t BLE_FRAME_FLAG_START = 0x01;
 inline constexpr uint8_t BLE_FRAME_FLAG_END = 0x02;
 

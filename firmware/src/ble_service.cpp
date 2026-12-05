@@ -54,8 +54,10 @@ class BleService::ServerCallbacks : public NimBLEServerCallbacks {
         owner_->activeSessionId_.store(owner_->nextSessionId_, std::memory_order_release);
         owner_->connAuthenticatedAndBonded_.store(false, std::memory_order_release);
         owner_->rxSubscribed_.store(false, std::memory_order_release);
+        owner_->negotiatedMtu_ = 23;
         owner_->decoder_.reset();
         owner_->txPacer_.clearOnDisconnect();
+        owner_->txPacer_.setChunkMaxBytes(BLE_BASELINE_CHUNK_BYTES);
       }
     }
 
@@ -83,8 +85,10 @@ class BleService::ServerCallbacks : public NimBLEServerCallbacks {
     owner_->currentPasskey_.store(0, std::memory_order_release);
     owner_->rejectAuthThisConn_ = false;
     owner_->pendingPasskeyNotice_ = false;
+    owner_->negotiatedMtu_ = 23;
     owner_->decoder_.reset();
     owner_->txPacer_.clearOnDisconnect();
+    owner_->txPacer_.setChunkMaxBytes(BLE_BASELINE_CHUNK_BYTES);
 
     if (disconnectedSid != 0U) {
       owner_->cmdQueue_.discardSession(disconnectedSid);
@@ -163,6 +167,21 @@ class BleService::ServerCallbacks : public NimBLEServerCallbacks {
     }
     if (shouldDisconnect && owner_->pServer_ != nullptr) {
       owner_->pServer_->disconnect(connHandle);
+    }
+  }
+
+  void onMTUChange(uint16_t MTU, ble_gap_conn_desc* desc) override {
+    if (owner_ == nullptr || desc == nullptr) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(owner_->mu_);
+    if (!owner_->connected_ || desc->conn_handle != owner_->activeConnHandle_) {
+      return;
+    }
+    owner_->negotiatedMtu_ = (MTU >= 23U) ? MTU : 23U;
+    const size_t maxAllowed = clampNegotiatedChunkBytes(owner_->negotiatedMtu_);
+    if (owner_->txPacer_.chunkMaxBytes() > maxAllowed) {
+      owner_->txPacer_.setChunkMaxBytes(maxAllowed);
     }
   }
 
@@ -277,6 +296,7 @@ void BleService::begin(const std::string& deviceName, Callbacks cbs) {
   initialized_.store(true, std::memory_order_release);
 
   NimBLEDevice::init(safeName);
+  NimBLEDevice::setMTU(247);
   NimBLEDevice::setSecurityIOCap(BLE_HS_IO_DISPLAY_ONLY);
   NimBLEDevice::setSecurityAuth(true, true, true);
   NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
@@ -384,6 +404,39 @@ uint32_t BleService::currentPasskey() const {
   return currentPasskey_.load(std::memory_order_acquire);
 }
 
+uint16_t BleService::negotiatedMtu() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return negotiatedMtu_;
+}
+
+size_t BleService::activeChunkMaxBytes() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return txPacer_.chunkMaxBytes();
+}
+
+size_t BleService::maxSupportedChunkBytes() const {
+  std::lock_guard<std::mutex> lock(mu_);
+  return clampNegotiatedChunkBytes(negotiatedMtu_);
+}
+
+bool BleService::setActiveChunkMaxBytes(size_t requestedBytes,
+                                        size_t& outAppliedBytes,
+                                        std::string& outErr) {
+  outErr.clear();
+  std::lock_guard<std::mutex> lock(mu_);
+  const size_t maxAllowed = clampNegotiatedChunkBytes(negotiatedMtu_);
+  if (requestedBytes < BLE_BASELINE_CHUNK_BYTES || requestedBytes > maxAllowed) {
+    outAppliedBytes = txPacer_.chunkMaxBytes();
+    outErr = "Requested chunkMaxBytes out of supported range [" +
+             std::to_string(BLE_BASELINE_CHUNK_BYTES) + ", " +
+             std::to_string(maxAllowed) + "]";
+    return false;
+  }
+  txPacer_.setChunkMaxBytes(requestedBytes);
+  outAppliedBytes = txPacer_.chunkMaxBytes();
+  return true;
+}
+
 void BleService::enqueueFrameErrorLocked(FrameErrorCode errCode) {
   if (!connected_ || !connAuthenticatedAndBonded_.load(std::memory_order_acquire)) {
     return;
@@ -427,6 +480,8 @@ void BleService::clearAllBonds() {
       rxSubscribed_.store(false, std::memory_order_release);
       decoder_.reset();
       txPacer_.clearOnDisconnect();
+      txPacer_.setChunkMaxBytes(BLE_BASELINE_CHUNK_BYTES);
+      negotiatedMtu_ = 23;
       const uint32_t sid = activeSessionId_.load(std::memory_order_acquire);
       if (sid != 0U) {
         cmdQueue_.discardSession(sid);

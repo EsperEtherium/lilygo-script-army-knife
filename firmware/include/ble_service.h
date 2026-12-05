@@ -11,6 +11,7 @@
 
 #include "action_dispatcher.h"
 #include "ble_framing.h"
+#include "file_codec.h"
 #include "sak_constants.h"
 
 class NimBLEServer;
@@ -40,6 +41,13 @@ class BleService {
   uint32_t activeSessionId() const;
   size_t bondCount() const;
   uint32_t currentPasskey() const;
+
+  uint16_t negotiatedMtu() const;
+  size_t activeChunkMaxBytes() const;
+  size_t maxSupportedChunkBytes() const;
+  bool setActiveChunkMaxBytes(size_t requestedBytes,
+                              size_t& outAppliedBytes,
+                              std::string& outErr);
 
   void queueResponseJson(const std::string& json);
   void queueEventJson(const std::string& json);
@@ -72,6 +80,7 @@ class BleService {
   uint32_t nextSessionId_ = 0;
   uint32_t connectStartedMs_ = 0;
   bool rejectAuthThisConn_ = false;
+  uint16_t negotiatedMtu_ = 23;
 
   std::atomic<uint32_t> activeSessionId_{0};
   std::atomic<bool> connAuthenticatedAndBonded_{false};
@@ -87,9 +96,9 @@ class BleService {
   uint32_t pendingPasskeyValue_ = 0;
   std::deque<uint32_t> pendingDisconnectSessions_;
 
-  BleFrameDecoder decoder_{MAX_WIRE_MESSAGE_BYTES_M1, BLE_REASSEMBLY_TIMEOUT_MS};
+  BleFrameDecoder decoder_{MAX_WIRE_MESSAGE_BYTES_M2, BLE_REASSEMBLY_TIMEOUT_MS};
   BleTxPacer txPacer_{BLE_BASELINE_CHUNK_BYTES,
-                      MAX_WIRE_MESSAGE_BYTES_M1,
+                      MAX_WIRE_MESSAGE_BYTES_M2,
                       BLE_TX_PACING_INTERVAL_MS,
                       BLE_TX_QUEUE_MAX_EVENTS};
   SessionCommandQueue cmdQueue_{16};

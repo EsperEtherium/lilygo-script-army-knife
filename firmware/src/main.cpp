@@ -15,6 +15,7 @@
 #include "ble_service.h"
 #include "board_pins.h"
 #include "display_ui.h"
+#include "file_codec.h"
 #include "hid_executor.h"
 #include "mode_controller.h"
 #include "sak_constants.h"
@@ -140,17 +141,41 @@ std::string serializeActionProgressJson(const ActionEvent& evt) {
   return out;
 }
 
+std::string serializeModeChangedJson() {
+  JsonDocument doc;
+  doc["event"] = "mode_changed";
+  doc["mode"] = deviceModeToString(gModeController.currentState());
+  doc["sdHealthy"] = gStorageManager.sdHealthy();
+  doc["sdStatus"] = gStorageManager.sdStatusText();
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+JsonObjectConst extractCommandParams(JsonObjectConst reqObj) {
+  const JsonVariantConst paramsVar = reqObj["params"];
+  if (paramsVar.is<JsonObjectConst>()) {
+    return paramsVar.as<JsonObjectConst>();
+  }
+  return reqObj;
+}
+
 std::string handleGetStatus(uint32_t cmdId) {
+  const DeviceMode mode = gModeController.currentState();
   JsonDocument doc;
   doc["id"] = cmdId;
   doc["ok"] = true;
   JsonObject data = doc["data"].to<JsonObject>();
-  data["mode"] = deviceModeToString(gModeController.currentState());
+  data["mode"] = deviceModeToString(mode);
   data["sdHealthy"] = gStorageManager.sdHealthy();
   data["sdStatus"] = gStorageManager.sdStatusText();
   data["bleName"] = gBleDeviceName;
-  data["chunkMaxBytes"] = BLE_BASELINE_CHUNK_BYTES;
-  data["maxWireBytes"] = MAX_WIRE_MESSAGE_BYTES_M1;
+  data["chunkMaxBytes"] = gBleService.activeChunkMaxBytes();
+  data["maxWireBytes"] = MAX_WIRE_MESSAGE_BYTES_M2;
+  data["maxFileBytes"] = MAX_EDITABLE_FILE_BYTES;
+  data["negotiatedMtu"] = gBleService.negotiatedMtu();
+  data["maxSupportedChunkBytes"] = gBleService.maxSupportedChunkBytes();
+  data["editable"] = (mode == DeviceMode::BleEdit);
   data["scriptCount"] = gStorageManager.catalog().size();
 
   if (gDispatcher && gDispatcher->hasActiveRun()) {
@@ -181,9 +206,9 @@ std::string handleListScripts(uint32_t cmdId) {
 
   std::string out;
   serializeJson(doc, out);
-  if (out.size() > MAX_WIRE_MESSAGE_BYTES_M1) {
+  if (out.size() > MAX_WIRE_MESSAGE_BYTES_M2) {
     return makeErrorResponseJson(
-        cmdId, "RESPONSE_TOO_LARGE", "Script catalog exceeds Milestone 1 4096-byte wire limit");
+        cmdId, "RESPONSE_TOO_LARGE", "Script catalog exceeds wire limit");
   }
   return out;
 }
@@ -200,12 +225,334 @@ std::string handleGetConfig(uint32_t cmdId) {
   return out;
 }
 
+std::string handleSetMode(uint32_t cmdId, JsonObjectConst reqObj) {
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const JsonVariantConst modeVar = paramsObj["mode"];
+  if (!modeVar.is<const char*>()) {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing string 'mode'");
+  }
+
+  const std::string requestedMode = modeVar.as<std::string>();
+  if (requestedMode == "USB_WRITE") {
+    return makeErrorResponseJson(
+        cmdId, "MODE_UNSUPPORTED", "USB_WRITE is not supported in Milestone 2");
+  }
+  if (requestedMode != "RUN" && requestedMode != "BLE_EDIT") {
+    return makeErrorResponseJson(
+        cmdId, "INVALID_PARAMS", "Unsupported mode; expected 'RUN' or 'BLE_EDIT'");
+  }
+
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(
+        cmdId, "BUSY_TRANSITION", "Mode transition already in progress");
+  }
+  if (curState == DeviceMode::SdFault || !gStorageManager.sdHealthy()) {
+    return makeErrorResponseJson(
+        cmdId, "SD_UNAVAILABLE", "microSD unavailable (" + gStorageManager.sdStatusText() + ")");
+  }
+
+  const DeviceMode target =
+      (requestedMode == "BLE_EDIT") ? DeviceMode::BleEdit : DeviceMode::Run;
+  if (curState == target) {
+    JsonDocument doc;
+    doc["id"] = cmdId;
+    doc["ok"] = true;
+    JsonObject data = doc["data"].to<JsonObject>();
+    data["mode"] = deviceModeToString(curState);
+    data["sdHealthy"] = gStorageManager.sdHealthy();
+    data["sdStatus"] = gStorageManager.sdStatusText();
+    std::string out;
+    serializeJson(doc, out);
+    return out;
+  }
+
+  const bool isRunActive = (gDispatcher && gDispatcher->hasActiveRun());
+  if (isRunActive) {
+    return makeErrorResponseJson(
+        cmdId, "BUSY", "Cannot change mode while an action is active");
+  }
+
+  std::string err;
+  const bool ok = (target == DeviceMode::BleEdit)
+                      ? gStorageManager.enterBleEdit(gModeController, isRunActive, err)
+                      : gStorageManager.exitBleEditToRun(gModeController, isRunActive, err);
+  if (!ok) {
+    if (gModeController.currentState() == DeviceMode::SdFault) {
+      gLastStatusText = gStorageManager.sdStatusText();
+      gBleService.queueEventJson(serializeModeChangedJson());
+      return makeErrorResponseJson(
+          cmdId, "SD_UNAVAILABLE", err.empty() ? "microSD transition failed" : err);
+    }
+    return makeErrorResponseJson(
+        cmdId, "MODE_CHANGE_FAILED", err.empty() ? "Mode transition failed" : err);
+  }
+
+  if (target == DeviceMode::Run && gDispatcher) {
+    gDispatcher->updateConfig(gStorageManager.config());
+  }
+  gLastStatusText = (target == DeviceMode::BleEdit) ? "BLE edit mode" : "Ready";
+  gBleService.queueEventJson(serializeModeChangedJson());
+
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["mode"] = deviceModeToString(gModeController.currentState());
+  data["sdHealthy"] = gStorageManager.sdHealthy();
+  data["sdStatus"] = gStorageManager.sdStatusText();
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+std::string handleReadFile(uint32_t cmdId, JsonObjectConst reqObj) {
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (curState == DeviceMode::SdFault || !gStorageManager.sdHealthy()) {
+    return makeErrorResponseJson(
+        cmdId, "SD_UNAVAILABLE", "microSD unavailable (" + gStorageManager.sdStatusText() + ")");
+  }
+  if (curState != DeviceMode::Run && curState != DeviceMode::BleEdit) {
+    return makeErrorResponseJson(cmdId, "WRONG_MODE", "read_file requires RUN or BLE_EDIT mode");
+  }
+
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const JsonVariantConst pathVar = paramsObj["path"];
+  if (!pathVar.is<const char*>()) {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing string 'path'");
+  }
+  const std::string path = pathVar.as<std::string>();
+
+  std::string raw;
+  std::string errCode;
+  std::string errMsg;
+  if (!gStorageManager.readEditableFile(path, raw, errCode, errMsg)) {
+    return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
+  }
+
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["path"] = path;
+  data["sizeBytes"] = raw.size();
+  data["contentBase64"] = base64Encode(raw);
+
+  std::string out;
+  serializeJson(doc, out);
+  if (out.size() > MAX_WIRE_MESSAGE_BYTES_M2) {
+    return makeErrorResponseJson(
+        cmdId, "RESPONSE_TOO_LARGE", "Encoded file exceeds wire message limit");
+  }
+  return out;
+}
+
+std::string handleWriteFile(uint32_t cmdId, JsonObjectConst reqObj) {
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (curState != DeviceMode::BleEdit) {
+    return makeErrorResponseJson(cmdId, "WRONG_MODE", "write_file requires BLE_EDIT mode");
+  }
+  if (!gStorageManager.sdHealthy()) {
+    return makeErrorResponseJson(cmdId, "SD_UNAVAILABLE", "microSD unavailable");
+  }
+
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const JsonVariantConst pathVar = paramsObj["path"];
+  const JsonVariantConst b64Var = paramsObj["contentBase64"];
+  if (!pathVar.is<const char*>()) {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing string 'path'");
+  }
+  if (!b64Var.is<const char*>()) {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing string 'contentBase64'");
+  }
+
+  const std::string path = pathVar.as<std::string>();
+  const std::string b64 = b64Var.as<std::string>();
+
+  std::string raw;
+  std::string errCode;
+  std::string errMsg;
+  if (!base64DecodeBounded(b64, MAX_EDITABLE_FILE_BYTES, raw, errCode, errMsg)) {
+    return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
+  }
+
+  if (!gStorageManager.writeFileAtomic(path, raw, errCode, errMsg)) {
+    return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
+  }
+
+  if (path == "/config.json" && gDispatcher) {
+    gDispatcher->updateConfig(gStorageManager.config());
+  }
+  gLastStatusText = "Saved " + path;
+
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["path"] = path;
+  data["sizeBytes"] = raw.size();
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+std::string handleDeleteFile(uint32_t cmdId, JsonObjectConst reqObj) {
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (curState != DeviceMode::BleEdit) {
+    return makeErrorResponseJson(cmdId, "WRONG_MODE", "delete_file requires BLE_EDIT mode");
+  }
+  if (!gStorageManager.sdHealthy()) {
+    return makeErrorResponseJson(cmdId, "SD_UNAVAILABLE", "microSD unavailable");
+  }
+
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const JsonVariantConst pathVar = paramsObj["path"];
+  if (!pathVar.is<const char*>()) {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing string 'path'");
+  }
+  const std::string path = pathVar.as<std::string>();
+
+  std::string errCode;
+  std::string errMsg;
+  if (!gStorageManager.deleteFileSafe(path, errCode, errMsg)) {
+    return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
+  }
+
+  gLastStatusText = "Deleted " + path;
+
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["path"] = path;
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+std::string handleSetConfig(uint32_t cmdId, JsonObjectConst reqObj) {
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (curState != DeviceMode::BleEdit) {
+    return makeErrorResponseJson(cmdId, "WRONG_MODE", "set_config requires BLE_EDIT mode");
+  }
+  if (!gStorageManager.sdHealthy()) {
+    return makeErrorResponseJson(cmdId, "SD_UNAVAILABLE", "microSD unavailable");
+  }
+
+  JsonVariantConst cfgVar;
+  const JsonVariantConst paramsVar = reqObj["params"];
+  if (paramsVar.is<JsonObjectConst>()) {
+    const JsonObjectConst paramsObj = paramsVar.as<JsonObjectConst>();
+    if (!paramsObj["config"].isNull()) {
+      if (!paramsObj["config"].is<JsonObjectConst>()) {
+        return makeErrorResponseJson(
+            cmdId, "INVALID_PARAMS", "Field 'config' must be a JSON object");
+      }
+      cfgVar = paramsObj["config"];
+    } else {
+      cfgVar = paramsVar;
+    }
+  } else if (!reqObj["config"].isNull()) {
+    if (!reqObj["config"].is<JsonObjectConst>()) {
+      return makeErrorResponseJson(
+          cmdId, "INVALID_PARAMS", "Field 'config' must be a JSON object");
+    }
+    cfgVar = reqObj["config"];
+  } else {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", "Missing JSON object 'config'");
+  }
+
+  std::string cfgInputJson;
+  serializeJson(cfgVar, cfgInputJson);
+
+  AppConfig parsedCfg{};
+  std::string parseErr;
+  if (!parseAppConfigJson(cfgInputJson, parsedCfg, parseErr)) {
+    return makeErrorResponseJson(
+        cmdId, "INVALID_CONFIG", parseErr.empty() ? "Invalid configuration" : parseErr);
+  }
+
+  std::string errCode;
+  std::string errMsg;
+  if (!gStorageManager.saveConfigAtomic(parsedCfg, errCode, errMsg)) {
+    return makeErrorResponseJson(cmdId, errCode.c_str(), errMsg);
+  }
+
+  if (gDispatcher) {
+    gDispatcher->updateConfig(gStorageManager.config());
+  }
+  gLastStatusText = "Config saved";
+
+  const std::string savedCfgJson = serializeAppConfigJson(gStorageManager.config());
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["config"] = serialized(savedCfgJson);
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
+std::string handleSetChunkSize(uint32_t cmdId, JsonObjectConst reqObj) {
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const JsonVariantConst chunkVar = paramsObj["chunkMaxBytes"];
+  if (!chunkVar.is<int64_t>()) {
+    return makeErrorResponseJson(
+        cmdId, "INVALID_PARAMS", "Missing integer 'chunkMaxBytes'");
+  }
+  const int64_t requestedRaw = chunkVar.as<int64_t>();
+  if (requestedRaw < 0) {
+    return makeErrorResponseJson(
+        cmdId, "INVALID_PARAMS", "Field 'chunkMaxBytes' must be non-negative");
+  }
+
+  size_t appliedBytes = BLE_BASELINE_CHUNK_BYTES;
+  std::string err;
+  if (!gBleService.setActiveChunkMaxBytes(
+          static_cast<size_t>(requestedRaw), appliedBytes, err)) {
+    return makeErrorResponseJson(cmdId, "INVALID_PARAMS", err);
+  }
+
+  JsonDocument doc;
+  doc["id"] = cmdId;
+  doc["ok"] = true;
+  JsonObject data = doc["data"].to<JsonObject>();
+  data["chunkMaxBytes"] = appliedBytes;
+  data["negotiatedMtu"] = gBleService.negotiatedMtu();
+  data["maxSupportedChunkBytes"] = gBleService.maxSupportedChunkBytes();
+  std::string out;
+  serializeJson(doc, out);
+  return out;
+}
+
 std::string handleSubmitAction(uint32_t cmdId,
                                uint32_t sessionId,
                                JsonObjectConst reqObj,
                                uint32_t nowMs) {
   if (!gDispatcher) {
     return makeErrorResponseJson(cmdId, "INTERNAL_ERROR", "Dispatcher not initialized");
+  }
+
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (curState != DeviceMode::Run && curState != DeviceMode::SdFault) {
+    return makeErrorResponseJson(
+        cmdId, "WRONG_MODE", "HID actions are blocked outside RUN/SD_FAULT mode");
   }
 
   const JsonVariantConst paramsVar = reqObj["params"];
@@ -296,6 +643,15 @@ std::string handleAbortRun(uint32_t cmdId, JsonObjectConst reqObj) {
     return makeErrorResponseJson(cmdId, "INTERNAL_ERROR", "Dispatcher not initialized");
   }
 
+  const DeviceMode curState = gModeController.currentState();
+  if (curState == DeviceMode::Transitioning) {
+    return makeErrorResponseJson(cmdId, "BUSY_TRANSITION", "Mode transition in progress");
+  }
+  if (curState != DeviceMode::Run && curState != DeviceMode::SdFault) {
+    return makeErrorResponseJson(
+        cmdId, "WRONG_MODE", "HID actions are blocked outside RUN/SD_FAULT mode");
+  }
+
   std::string targetRunId;
   const JsonVariantConst paramsVar = reqObj["params"];
   if (!paramsVar.isNull()) {
@@ -361,9 +717,21 @@ void handleBleCommand(uint32_t sessionId, const std::string& rawJson) {
     gBleService.queueResponseJson(handleAbortRun(cmdId, reqObj));
   } else if (cmd == "get_config") {
     gBleService.queueResponseJson(handleGetConfig(cmdId));
+  } else if (cmd == "set_mode") {
+    gBleService.queueResponseJson(handleSetMode(cmdId, reqObj));
+  } else if (cmd == "read_file") {
+    gBleService.queueResponseJson(handleReadFile(cmdId, reqObj));
+  } else if (cmd == "write_file") {
+    gBleService.queueResponseJson(handleWriteFile(cmdId, reqObj));
+  } else if (cmd == "delete_file") {
+    gBleService.queueResponseJson(handleDeleteFile(cmdId, reqObj));
+  } else if (cmd == "set_config") {
+    gBleService.queueResponseJson(handleSetConfig(cmdId, reqObj));
+  } else if (cmd == "set_chunk_size") {
+    gBleService.queueResponseJson(handleSetChunkSize(cmdId, reqObj));
   } else {
     gBleService.queueResponseJson(makeErrorResponseJson(
-        cmdId, "UNKNOWN_COMMAND", "Unsupported command in Milestone 1: " + cmd));
+        cmdId, "UNKNOWN_COMMAND", "Unsupported command: " + cmd));
   }
 }
 
@@ -484,6 +852,16 @@ void setup() {
   cbs.onSessionDisconnected = [](uint32_t disconnectedSessionId) {
     if (gDispatcher) {
       gDispatcher->onSessionDisconnected(disconnectedSessionId);
+    }
+    if (gModeController.onBleDisconnectedDuringEdit()) {
+      std::string err;
+      (void)gStorageManager.exitBleEditToRun(gModeController, false, err);
+      if (gDispatcher) {
+        gDispatcher->updateConfig(gStorageManager.config());
+      }
+      gLastStatusText = gStorageManager.sdHealthy()
+                            ? "Edit ended (BLE lost)"
+                            : "SD remount failed";
     }
   };
   cbs.onPasskeyGenerated = [](uint32_t /*passkey*/) {

@@ -12,6 +12,7 @@
 #include "action_dispatcher.h"
 #include "app_config.h"
 #include "ble_framing.h"
+#include "file_codec.h"
 #include "hid_executor.h"
 #include "mode_controller.h"
 #include "sak_constants.h"
@@ -1196,6 +1197,209 @@ void test_unready_hid_sink_reports_error_not_sent(void) {
   TEST_ASSERT_EQUAL_STRING("USB HID not ready", ev.detail.c_str());
 }
 
+void test_ble_edit_limits_separated(void) {
+  // Raw 12288-byte binary-ish buffer (all byte values 0..255 repeated).
+  std::string raw12k(MAX_EDITABLE_FILE_BYTES, '\0');
+  for (size_t i = 0; i < raw12k.size(); ++i) {
+    raw12k[i] = static_cast<char>(i & 0xFF);
+  }
+
+  const std::string b64 = base64Encode(raw12k);
+  TEST_ASSERT_EQUAL_UINT32(16384, static_cast<uint32_t>(b64.size()));
+
+  // Wrap inside a write_file JSON envelope and verify it fits strictly inside M2 wire limit.
+  JsonDocument reqDoc;
+  reqDoc["id"] = 42;
+  reqDoc["cmd"] = "write_file";
+  JsonObject params = reqDoc["params"].to<JsonObject>();
+  params["path"] = "/scripts/large-script.ps1";
+  params["contentBase64"] = b64;
+  std::string envelope;
+  serializeJson(reqDoc, envelope);
+  TEST_ASSERT_LESS_THAN_UINT32(static_cast<uint32_t>(MAX_WIRE_MESSAGE_BYTES_M2),
+                               static_cast<uint32_t>(envelope.size()));
+
+  // Round-trip through encodeBleFrames + BleFrameDecoder(MAX_WIRE_MESSAGE_BYTES_M2)
+  // at both 20-byte baseline and 180-byte negotiated chunk sizes.
+  const size_t chunkSizes[] = {BLE_BASELINE_CHUNK_BYTES, BLE_MAX_NEGOTIATED_CHUNK_BYTES};
+  for (size_t chunkMax : chunkSizes) {
+    const auto frames = encodeBleFrames(5, envelope, chunkMax, MAX_WIRE_MESSAGE_BYTES_M2);
+    TEST_ASSERT_FALSE(frames.empty());
+
+    BleFrameDecoder decoder(MAX_WIRE_MESSAGE_BYTES_M2, BLE_REASSEMBLY_TIMEOUT_MS);
+    std::string reassembled;
+    FrameErrorCode frameErr = FrameErrorCode::None;
+    for (size_t i = 0; i < frames.size(); ++i) {
+      TEST_ASSERT_LESS_OR_EQUAL_UINT32(static_cast<uint32_t>(chunkMax),
+                                       static_cast<uint32_t>(frames[i].size()));
+      const FrameFeedStatus st = decoder.feed(
+          frames[i].data(), frames[i].size(), 1000 + static_cast<uint32_t>(i * 12), reassembled, frameErr);
+      if (i + 1 < frames.size()) {
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(FrameFeedStatus::Incomplete), static_cast<int>(st));
+      } else {
+        TEST_ASSERT_EQUAL_INT(static_cast<int>(FrameFeedStatus::Complete), static_cast<int>(st));
+      }
+      TEST_ASSERT_EQUAL_INT(static_cast<int>(FrameErrorCode::None), static_cast<int>(frameErr));
+    }
+    TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(envelope.size()),
+                             static_cast<uint32_t>(reassembled.size()));
+    TEST_ASSERT_EQUAL_STRING(envelope.c_str(), reassembled.c_str());
+
+    JsonDocument parsed;
+    TEST_ASSERT_FALSE(deserializeJson(parsed, reassembled).operator bool());
+    const std::string decodedB64 = parsed["params"]["contentBase64"].as<std::string>();
+    std::string decodedRaw;
+    std::string errCode;
+    std::string errMsg;
+    TEST_ASSERT_TRUE(base64DecodeBounded(
+        decodedB64, MAX_EDITABLE_FILE_BYTES, decodedRaw, errCode, errMsg));
+    TEST_ASSERT_EQUAL_UINT32(static_cast<uint32_t>(raw12k.size()),
+                             static_cast<uint32_t>(decodedRaw.size()));
+    TEST_ASSERT_EQUAL_MEMORY(raw12k.data(), decodedRaw.data(), raw12k.size());
+  }
+
+  // Empty Base64 decodes cleanly to empty buffer.
+  {
+    std::string decodedRaw = "nonempty";
+    std::string errCode;
+    std::string errMsg;
+    TEST_ASSERT_TRUE(base64DecodeBounded("", MAX_EDITABLE_FILE_BYTES, decodedRaw, errCode, errMsg));
+    TEST_ASSERT_TRUE(decodedRaw.empty());
+  }
+
+  // Raw 12289-byte buffer Base64-encoded must be rejected with FILE_TOO_LARGE.
+  {
+    const std::string rawTooBig(MAX_EDITABLE_FILE_BYTES + 1, 'A');
+    const std::string b64TooBig = base64Encode(rawTooBig);
+    std::string decodedRaw;
+    std::string errCode;
+    std::string errMsg;
+    TEST_ASSERT_FALSE(base64DecodeBounded(
+        b64TooBig, MAX_EDITABLE_FILE_BYTES, decodedRaw, errCode, errMsg));
+    TEST_ASSERT_EQUAL_STRING("FILE_TOO_LARGE", errCode.c_str());
+    TEST_ASSERT_TRUE(decodedRaw.empty());
+  }
+
+  // Malformed Base64 cases must be rejected with INVALID_BASE64.
+  const char* malformedCases[] = {
+      "abc",          // length not a multiple of 4
+      "ab$d",         // invalid character
+      "a=bc",         // padding in middle
+      "====",         // padding in positions 0/1
+      "ab=c",         // single = not at end
+      "ab==cd==",     // padding in non-final quantum
+      "YWJ\n",        // whitespace not allowed
+  };
+  for (const char* badCase : malformedCases) {
+    std::string decodedRaw;
+    std::string errCode;
+    std::string errMsg;
+    TEST_ASSERT_FALSE_MESSAGE(
+        base64DecodeBounded(badCase, MAX_EDITABLE_FILE_BYTES, decodedRaw, errCode, errMsg),
+        badCase);
+    TEST_ASSERT_EQUAL_STRING("INVALID_BASE64", errCode.c_str());
+  }
+  // Non-canonical trailing bits in padded quantum rejected with INVALID_BASE64.
+  {
+    std::string decodedRaw;
+    std::string errCode;
+    std::string errMsg;
+    // "AR==" has v1=17 (010001), low 4 bits non-zero.
+    TEST_ASSERT_FALSE(base64DecodeBounded("AR==", MAX_EDITABLE_FILE_BYTES, decodedRaw, errCode, errMsg));
+    TEST_ASSERT_EQUAL_STRING("INVALID_BASE64", errCode.c_str());
+  }
+}
+
+void test_deletable_path_blocks_protected_files(void) {
+  TEST_ASSERT_TRUE(isDeletablePath("/scripts/test.ps1"));
+  TEST_ASSERT_TRUE(isDeletablePath("/scripts/test.json"));
+  TEST_ASSERT_TRUE(isDeletablePath("/scripts/note.txt"));
+  TEST_ASSERT_TRUE(isDeletablePath("/scripts/setup.sh"));
+
+  TEST_ASSERT_FALSE(isDeletablePath("/config.json"));
+  TEST_ASSERT_FALSE(isDeletablePath("/.scriptknife-media.json"));
+  TEST_ASSERT_FALSE(isDeletablePath("/scripts/../config.json"));
+  TEST_ASSERT_FALSE(isDeletablePath("/scripts/bad.tmp"));
+  TEST_ASSERT_FALSE(isDeletablePath("/other.txt"));
+  TEST_ASSERT_FALSE(isDeletablePath("/scripts/"));
+  TEST_ASSERT_FALSE(isDeletablePath(""));
+}
+
+void test_ble_edit_disconnect_cleanup_and_commit_before_publish(void) {
+  ModeController modeCtrl;
+  std::string err;
+
+  // Enter MSC callback then begin Run -> BleEdit: must stay Transitioning until drained.
+  TEST_ASSERT_TRUE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Transitioning),
+                        static_cast<int>(modeCtrl.currentState()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.publishedMode()));
+  TEST_ASSERT_FALSE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_FALSE(modeCtrl.commitTransition(true));
+
+  // Drain completes -> commitTransition(true) publishes BleEdit.
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_TRUE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit),
+                        static_cast<int>(modeCtrl.currentState()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit),
+                        static_cast<int>(modeCtrl.publishedMode()));
+
+  // BLE disconnect during BleEdit sets Transitioning -> Run.
+  TEST_ASSERT_TRUE(modeCtrl.onBleDisconnectedDuringEdit());
+  TEST_ASSERT_TRUE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Transitioning),
+                        static_cast<int>(modeCtrl.currentState()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.targetMode()));
+  // Published mode stays BleEdit until commit.
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::BleEdit),
+                        static_cast<int>(modeCtrl.publishedMode()));
+
+  // Commit(true) publishes Run.
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_FALSE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.currentState()));
+
+  // BLE disconnect while transitioning Run -> BleEdit with in-flight MSC callback
+  // redirects target to Run and refuses commitTransition(true) until drained.
+  TEST_ASSERT_TRUE(modeCtrl.tryEnterMscCallback());
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.onBleDisconnectedDuringEdit());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.targetMode()));
+  TEST_ASSERT_FALSE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_FALSE(modeCtrl.commitTransition(true));
+  modeCtrl.exitMscCallback();
+  TEST_ASSERT_TRUE(modeCtrl.canCompleteDrain());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::Run),
+                        static_cast<int>(modeCtrl.publishedMode()));
+
+  // Re-enter BleEdit and verify failed remount on disconnect enters SdFault.
+  TEST_ASSERT_TRUE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(true));
+  TEST_ASSERT_TRUE(modeCtrl.onBleDisconnectedDuringEdit());
+  TEST_ASSERT_TRUE(modeCtrl.commitTransition(false));
+  TEST_ASSERT_FALSE(modeCtrl.isTransitioning());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::SdFault),
+                        static_cast<int>(modeCtrl.currentState()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(DeviceMode::SdFault),
+                        static_cast<int>(modeCtrl.publishedMode()));
+}
+
+void test_negotiated_chunk_bytes_clamping(void) {
+  TEST_ASSERT_EQUAL_UINT32(20, static_cast<uint32_t>(clampNegotiatedChunkBytes(0)));
+  TEST_ASSERT_EQUAL_UINT32(20, static_cast<uint32_t>(clampNegotiatedChunkBytes(23)));
+  TEST_ASSERT_EQUAL_UINT32(97, static_cast<uint32_t>(clampNegotiatedChunkBytes(100)));
+  TEST_ASSERT_EQUAL_UINT32(180, static_cast<uint32_t>(clampNegotiatedChunkBytes(185)));
+  TEST_ASSERT_EQUAL_UINT32(180, static_cast<uint32_t>(clampNegotiatedChunkBytes(247)));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -1224,5 +1428,9 @@ int main(int argc, char** argv) {
   RUN_TEST(test_mode_controller_try_enter_msc_callback_and_drain);
   RUN_TEST(test_confirm_button_rejects_already_expired_run_before_tick);
   RUN_TEST(test_unready_hid_sink_reports_error_not_sent);
+  RUN_TEST(test_ble_edit_limits_separated);
+  RUN_TEST(test_deletable_path_blocks_protected_files);
+  RUN_TEST(test_ble_edit_disconnect_cleanup_and_commit_before_publish);
+  RUN_TEST(test_negotiated_chunk_bytes_clamping);
   return UNITY_END();
 }
