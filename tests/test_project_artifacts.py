@@ -396,9 +396,10 @@ class ProjectArtifactsTest(unittest.TestCase):
         for idx in range(1, 5):
             self.assertRegex(
                 readme,
-                rf"HW-3\.{idx}.*PENDING",
-                f"Expected HW-3.{idx} marked PENDING in README.md",
+                rf"HW-3\.{idx}.*(PENDING|PASSED)",
+                f"Expected HW-3.{idx} status in README.md",
             )
+        self.assertRegex(readme, r"HW-3\.2.*PENDING", "HW-3.2 must remain PENDING until observed on Linux")
         self.assertIn("executionpolicy", readme_lower)
 
     def test_milestone3b_state_changing_scripts_preview_and_safety(self) -> None:

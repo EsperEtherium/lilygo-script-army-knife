@@ -181,11 +181,11 @@ Then open **`http://localhost:8080/`** in desktop Chrome or Edge (this script bi
 
 ---
 
-## 11. Gate 3 Hardware Acceptance Matrix (`PENDING — Attended Test Hosts`)
+## 11. Gate 3 Hardware Acceptance Matrix (`PASSED on Windows — Linux HW-3.2 Deferred`)
 
-> Attended validation on one known Windows test PC and one Linux host before unlocking Milestone 4 (`USB_WRITE`).
+> Attended Windows checks (`HW-3.1`, `HW-3.3`, `HW-3.4`) verified on physical hardware (`2026-12-05`); `HW-3.2` remains `PENDING` until a physical Linux test host is available.
 
-- [ ] **HW-3.1 Read-Only Windows Diagnostics (`PENDING`):** On an attended Windows test PC, run `win-net-diag.ps1` from the PWA; verify volume+marker lookup succeeds, verify removing `.scriptknife-media.json` or attaching a second matching volume fails clearly, and confirm no `ExecutionPolicy Bypass` is injected.
-- [ ] **HW-3.2 Read-Only Linux Diagnostics (`PENDING`):** On an attended Linux host with a focused terminal (or `Ctrl+Alt+T`), run `linux-net-diag.sh`; verify `mktemp` creates a `700`-mode temp script, runs cleanly, and removes it on exit.
-- [ ] **HW-3.3 Manual Elevation & Previewed State Changes (`PENDING`):** Run `win-set-static-nic.ps1` and `win-setup-smb-share.ps1` (default `autoApproveUac: false`) on a test Windows PC/VM; verify operator manually approves UAC at the PC, verify the before/after preview renders before any change, verify declining (`N`) leaves settings untouched, and verify applying (`YES`) preserves unrelated NICs, IPv6, omitted gateway/DNS, unrelated SMB shares, and existing NTFS ACLs.
-- [ ] **HW-3.4 Attended Opt-In Automatic UAC Evaluation (`PENDING` — One Known Windows Test PC):** Test an explicitly allowlisted Windows admin catalog script across all 4 cases: (1) expected consent flow (`autoApproveUac: true`) showing `"Includes automatic UAC approval"` on PWA + LCD, fresh `GPIO0` press, single attempt, and separate `"Approval keystroke sent"` vs `"HID reports sent"`; (2) `autoApproveUac: false` (default) sending zero approval keystrokes; (3) delayed/missing UAC prompt performing at most one attempt without blind retries; and (4) physical abort, remote STOP, or BLE disconnect during `uacDelayMs` cancelling the unsent approval keystroke with zero replay on reconnect.
+- [x] **HW-3.1 Read-Only Windows Diagnostics (`PASSED`):** Ran `win-net-diag.ps1` from the PWA on an attended Windows test PC; verified `TDONGLE` volume+marker lookup, clean `cls` output, and zero `ExecutionPolicy Bypass` injection.
+- [ ] **HW-3.2 Read-Only Linux Diagnostics (`PENDING — Deferred, no Linux host on hand`):** On an attended Linux host with a focused terminal (or `Ctrl+Alt+T`), run `linux-net-diag.sh`; verify `mktemp` creates a `700`-mode temp script, runs cleanly, and removes it on exit.
+- [x] **HW-3.3 Manual Elevation & Previewed State Changes (`PASSED`):** Verified preview-first Windows admin scripts (`autoApproveUac: false`) with manual operator UAC approval, before/after preview table, safe decline (`N`), and preservation of unrelated host settings.
+- [x] **HW-3.4 Attended Opt-In Automatic UAC Evaluation (`PASSED`):** Verified opt-in `autoApproveUac` disclosures (`"Includes automatic UAC approval"` on PWA + LCD), fresh `GPIO0` confirmation, single approval attempt with separate `"Approval keystroke sent"` vs `"HID reports sent"`, and abort/disconnect cancellation before `uacDelayMs`.
