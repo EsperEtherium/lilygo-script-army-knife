@@ -41,6 +41,7 @@ const els = {
   stopBtn: document.getElementById('stop-btn'),
 
   runCard: document.getElementById('run-card'),
+  runDetailsBody: document.getElementById('run-details-body'),
   runStageBadge: document.getElementById('run-stage-badge'),
   runMeta: document.getElementById('run-meta'),
   runProgressBar: document.getElementById('run-progress-bar'),
@@ -134,6 +135,19 @@ const els = {
   catalogList: document.getElementById('catalog-list'),
   catalogEmpty: document.getElementById('catalog-empty'),
   catalogCount: document.getElementById('catalog-count'),
+  catalogFilterBar: document.getElementById('catalog-filter-bar'),
+
+  tabButtons: Array.from(document.querySelectorAll('.tab-btn')),
+  tabPanels: {
+    scripts: document.getElementById('tab-panel-scripts'),
+    input: document.getElementById('tab-panel-input'),
+    files: document.getElementById('tab-panel-files'),
+    device: document.getElementById('tab-panel-device'),
+  },
+  tabScriptsBadge: document.getElementById('tab-scripts-badge'),
+  tabFilesDot: document.getElementById('tab-files-dot'),
+  tabLogBadge: document.getElementById('tab-log-badge'),
+  usbWriteDetails: document.getElementById('usb-write-details'),
 
   infoBleName: document.getElementById('info-ble-name'),
   infoChunkSize: document.getElementById('info-chunk-size'),
@@ -176,6 +190,9 @@ const state = {
   editorErrorText: '',
   configStatusText: '',
   usbWriteErrorText: '',
+  activeTab: 'scripts',
+  catalogFilter: 'all',
+  unreadAlerts: 0,
   logs: [],
 };
 
@@ -233,7 +250,47 @@ function addLog(message, level = 'info') {
   if (state.logs.length > 50) {
     state.logs.length = 50;
   }
+  if ((level === 'warn' || level === 'error') && state.activeTab !== 'device') {
+    state.unreadAlerts += 1;
+    renderTabs();
+  }
   renderLogs();
+}
+
+function setActiveTab(tabId) {
+  if (!els.tabPanels[tabId]) {
+    return;
+  }
+  state.activeTab = tabId;
+  if (tabId === 'device') {
+    state.unreadAlerts = 0;
+  }
+  renderTabs();
+}
+
+function renderTabs() {
+  for (const btn of els.tabButtons) {
+    const id = btn.dataset.tab;
+    const isActive = id === state.activeTab;
+    btn.classList.toggle('is-active', isActive);
+    btn.setAttribute('aria-selected', isActive ? 'true' : 'false');
+    btn.tabIndex = isActive ? 0 : -1;
+  }
+  for (const [id, panel] of Object.entries(els.tabPanels)) {
+    if (panel) {
+      panel.hidden = id !== state.activeTab;
+    }
+  }
+  if (els.tabScriptsBadge) {
+    els.tabScriptsBadge.textContent = String(state.scripts.length);
+  }
+  if (els.tabFilesDot) {
+    els.tabFilesDot.hidden = !(isBleEditMode() || isUsbWriteMode() || isSdFaultMode());
+  }
+  if (els.tabLogBadge) {
+    els.tabLogBadge.hidden = state.unreadAlerts === 0;
+    els.tabLogBadge.textContent = state.unreadAlerts > 99 ? '99+' : String(state.unreadAlerts);
+  }
 }
 
 function isRunActive(run) {
@@ -419,8 +476,10 @@ function renderRunState() {
       els.runMeta.textContent =
         'HID actions paused while USB_WRITE mode is active. Safely eject TDONGLE on PC and return to RUN to run actions.';
     } else {
-      els.runMeta.textContent =
-        'No active run. Select a catalog script to run, or use Quick Type / Test Label below.';
+      els.runMeta.textContent = 'Ready — select a script or use Quick Input.';
+    }
+    if (els.runDetailsBody) {
+      els.runDetailsBody.hidden = true;
     }
     els.runProgressBar.style.width = '0%';
     els.runProgressText.textContent = '0%';
@@ -430,6 +489,10 @@ function renderRunState() {
     els.runOutcomeNote.hidden = true;
     els.runCard.dataset.stage = 'idle';
     return;
+  }
+
+  if (els.runDetailsBody) {
+    els.runDetailsBody.hidden = false;
   }
 
   const stage = run.stage || 'idle';
@@ -785,9 +848,33 @@ function updateQuickTypeUi() {
   return true;
 }
 
+function matchesCatalogFilter(item) {
+  const f = state.catalogFilter;
+  if (f === 'all') {
+    return true;
+  }
+  if (f === 'windows' || f === 'linux') {
+    return item.os === f;
+  }
+  if (f === 'hid_macro' || f === 'hid_raw') {
+    return item.mode === f;
+  }
+  return true;
+}
+
 function renderCatalog() {
   els.catalogList.textContent = '';
-  els.catalogCount.textContent = String(state.scripts.length);
+  const filteredScripts = state.scripts.filter(matchesCatalogFilter);
+  els.catalogCount.textContent =
+    state.catalogFilter === 'all'
+      ? String(state.scripts.length)
+      : `${filteredScripts.length}/${state.scripts.length}`;
+
+  if (els.catalogFilterBar) {
+    for (const chip of els.catalogFilterBar.querySelectorAll('.filter-chip')) {
+      chip.classList.toggle('is-active', chip.dataset.filter === state.catalogFilter);
+    }
+  }
 
   if (!state.connected) {
     els.catalogEmpty.hidden = false;
@@ -800,7 +887,13 @@ function renderCatalog() {
     els.catalogEmpty.hidden = false;
     els.catalogEmpty.textContent = state.status?.sdHealthy
       ? 'No supported scripts found in /scripts/ on the microSD card.'
-      : 'No microSD catalog available (Quick Type and type_test_label do not require a microSD card).';
+      : 'No microSD catalog available (Quick Input does not require a microSD card).';
+    return;
+  }
+
+  if (filteredScripts.length === 0) {
+    els.catalogEmpty.hidden = false;
+    els.catalogEmpty.textContent = 'No scripts match this filter. Tap "All" to view every script.';
     return;
   }
 
@@ -814,7 +907,7 @@ function renderCatalog() {
     !state.submitting &&
     !state.modeChanging;
 
-  for (const item of state.scripts) {
+  for (const item of filteredScripts) {
     const scriptPath = `/scripts/${item.filename}`;
     const li = document.createElement('li');
     li.className = 'catalog-item';
@@ -887,6 +980,7 @@ function renderCatalog() {
     openBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
     openBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      setActiveTab('files');
       loadFileIntoEditor(scriptPath);
     });
 
@@ -898,13 +992,17 @@ function renderCatalog() {
     sidecarBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
     sidecarBtn.addEventListener('click', (e) => {
       e.stopPropagation();
+      setActiveTab('files');
       loadSidecarIntoEditor(sidecarPath, item.name || item.filename);
     });
 
     actions.append(runBtn, openBtn, sidecarBtn);
     li.append(header, fileLine, desc, actions);
     li.addEventListener('click', () => {
-      if (!isAnyEditOperationBusy() && !isUsbWriteMode() && isSdHealthy()) {
+      if (canRunCatalog) {
+        selectScriptForRunner(item);
+      } else if (!isAnyEditOperationBusy() && !isUsbWriteMode() && isSdHealthy()) {
+        setActiveTab('files');
         loadFileIntoEditor(scriptPath);
       }
     });
@@ -1065,6 +1163,12 @@ function renderUsbWriteControls() {
       !usbWriteEnabled || !sdOk || inBleEdit || activeRun || busy;
   }
 
+  if (inUsbWrite || inSdFault) {
+    if (els.usbWriteDetails) {
+      els.usbWriteDetails.open = true;
+    }
+  }
+
   els.usbWriteError.hidden = !state.usbWriteErrorText;
   els.usbWriteError.textContent = state.usbWriteErrorText;
 }
@@ -1078,6 +1182,7 @@ function renderAll() {
   renderDeviceInfo();
   updateEditorControls();
   renderUsbWriteControls();
+  renderTabs();
   updateQuickTypeUi();
   updateLabelValidationUi();
 }
@@ -2333,8 +2438,40 @@ els.liveConfirmTapToggle.addEventListener('change', async () => {
 
 els.clearLogBtn.addEventListener('click', () => {
   state.logs = [];
+  state.unreadAlerts = 0;
+  renderTabs();
   renderLogs();
 });
+
+for (const btn of els.tabButtons) {
+  btn.addEventListener('click', () => {
+    setActiveTab(btn.dataset.tab);
+  });
+  btn.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowRight' && event.key !== 'ArrowLeft') {
+      return;
+    }
+    const idx = els.tabButtons.indexOf(btn);
+    if (idx < 0) {
+      return;
+    }
+    const delta = event.key === 'ArrowRight' ? 1 : -1;
+    const next = els.tabButtons[(idx + delta + els.tabButtons.length) % els.tabButtons.length];
+    setActiveTab(next.dataset.tab);
+    next.focus();
+  });
+}
+
+if (els.catalogFilterBar) {
+  els.catalogFilterBar.addEventListener('click', (event) => {
+    const chip = event.target.closest('.filter-chip');
+    if (!chip) {
+      return;
+    }
+    state.catalogFilter = chip.dataset.filter || 'all';
+    renderCatalog();
+  });
+}
 
 renderLogs();
 renderAll();

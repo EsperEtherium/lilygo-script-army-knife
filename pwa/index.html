@@ -6,7 +6,7 @@
     <meta name="theme-color" content="#0b1117" />
     <meta
       name="description"
-      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 4: Script Runner, BLE_EDIT, and Gated USB_WRITE)"
+      content="Offline Web Bluetooth controller for LILYGO T-Dongle-S3 (Milestone 4: Script Runner, Quick Keys, BLE_EDIT, and Gated USB_WRITE)"
     />
     <title>LilyGO Script Army Knife</title>
     <link rel="manifest" href="./manifest.webmanifest" />
@@ -22,7 +22,7 @@
           <div>
             <h1>ScriptKnife</h1>
             <p class="subtitle">
-              LILYGO T-Dongle-S3 • Milestone 4 (Script Runner, BLE_EDIT &amp; Gated USB_WRITE)
+              LILYGO T-Dongle-S3 • Milestone 4 (Scripts, Quick Keys, BLE_EDIT &amp; USB_WRITE)
             </p>
           </div>
         </div>
@@ -42,461 +42,612 @@
         <button id="refresh-btn" type="button" class="btn btn-secondary" disabled>Refresh</button>
         <button id="stop-btn" type="button" class="btn btn-danger" disabled>STOP</button>
       </div>
+
+      <section id="run-card" class="run-strip" data-stage="idle">
+        <div class="run-strip-top">
+          <div class="run-strip-summary">
+            <span id="run-stage-badge" class="badge badge-muted">Idle</span>
+            <span id="run-meta" class="muted small">Connect to a paired ScriptKnife dongle to start.</span>
+          </div>
+          <label class="confirm-inline-toggle" title="Uncheck while connected to bypass physical GPIO0 button confirmation for normal actions">
+            <input id="live-confirm-tap-toggle" type="checkbox" checked disabled />
+            <span>Physical GPIO0 Confirm</span>
+          </label>
+        </div>
+
+        <div id="run-details-body" class="run-details-body" hidden>
+          <div class="progress-row" aria-label="Execution progress">
+            <div class="progress-track">
+              <div id="run-progress-bar" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <span id="run-progress-text" class="progress-text">0%</span>
+          </div>
+          <p id="run-detail" class="run-detail">Waiting for action.</p>
+          <div id="run-auto-uac-banner" class="banner banner-autouac" hidden>
+            <strong id="run-auto-uac-heading">Includes automatic UAC approval</strong>
+            <p id="run-auto-uac-text" class="small">
+              Requires a fresh physical button press on the dongle. The dongle cannot identify the UAC
+              dialog, verify which program requested elevation, or confirm that elevation succeeded.
+              Credential prompts still require the operator at the PC.
+            </p>
+          </div>
+          <p id="run-approval-note" class="callout callout-warn" hidden></p>
+          <p id="run-outcome-note" class="callout callout-ok" hidden></p>
+          <p id="live-confirm-tap-hint" class="small muted">
+            Opt-in automatic UAC scripts always require a physical button press; save in BLE_EDIT
+            Config Editor to persist across reboots.
+          </p>
+          <p class="safety-note">
+            <strong>STOP semantics:</strong> STOP cancels further keystrokes from the dongle only (it
+            cannot stop a script already running on the host). BLE disconnect also cancels any active
+            or awaiting action and never replays on reconnect.
+          </p>
+        </div>
+      </section>
+
+      <nav class="tab-bar" role="tablist" aria-label="ScriptKnife sections">
+        <button
+          id="tab-btn-scripts"
+          type="button"
+          class="tab-btn is-active"
+          role="tab"
+          aria-selected="true"
+          aria-controls="tab-panel-scripts"
+          data-tab="scripts"
+        >
+          <span>Scripts</span>
+          <span id="tab-scripts-badge" class="tab-pill">0</span>
+        </button>
+        <button
+          id="tab-btn-input"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          aria-controls="tab-panel-input"
+          data-tab="input"
+        >
+          <span>Quick Input</span>
+        </button>
+        <button
+          id="tab-btn-files"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          aria-controls="tab-panel-files"
+          data-tab="files"
+        >
+          <span>Files &amp; Drives</span>
+          <span id="tab-files-dot" class="tab-dot" hidden></span>
+        </button>
+        <button
+          id="tab-btn-device"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          aria-controls="tab-panel-device"
+          data-tab="device"
+        >
+          <span>Device &amp; Log</span>
+          <span id="tab-log-badge" class="tab-pill tab-pill-warn" hidden>0</span>
+        </button>
+      </nav>
     </header>
 
-    <main class="grid">
-      <section id="run-card" class="card card-wide" data-stage="idle">
-        <div class="card-header">
-          <h2>Active Run &amp; Physical Confirmation</h2>
-          <span id="run-stage-badge" class="badge badge-muted">Idle</span>
-        </div>
-        <p id="run-meta" class="muted">Connect to a paired ScriptKnife dongle to start.</p>
-        <div class="progress-row" aria-label="Execution progress">
-          <div class="progress-track">
-            <div id="run-progress-bar" class="progress-fill" style="width: 0%"></div>
+    <main class="app-main">
+      <!-- TAB 1: SCRIPTS -->
+      <div
+        id="tab-panel-scripts"
+        class="tab-panel grid"
+        role="tabpanel"
+        aria-labelledby="tab-btn-scripts"
+      >
+        <section class="card">
+          <div class="card-header">
+            <h2>MicroSD Catalog</h2>
+            <span id="catalog-count" class="chip">0</span>
           </div>
-          <span id="run-progress-text" class="progress-text">0%</span>
-        </div>
-        <p id="run-detail" class="run-detail">Waiting for action.</p>
-        <div id="run-auto-uac-banner" class="banner banner-autouac" hidden>
-          <strong id="run-auto-uac-heading">Includes automatic UAC approval</strong>
-          <p id="run-auto-uac-text" class="small">
-            Requires a fresh physical button press on the dongle. The dongle cannot identify the UAC
-            dialog, verify which program requested elevation, or confirm that elevation succeeded.
-            Credential prompts still require the operator at the PC.
+          <div id="catalog-filter-bar" class="filter-bar" role="group" aria-label="Filter scripts">
+            <button type="button" class="filter-chip is-active" data-filter="all">All</button>
+            <button type="button" class="filter-chip" data-filter="windows">Windows</button>
+            <button type="button" class="filter-chip" data-filter="linux">Linux</button>
+            <button type="button" class="filter-chip" data-filter="hid_macro">Macros</button>
+            <button type="button" class="filter-chip" data-filter="hid_raw">Snippets</button>
+          </div>
+          <p id="catalog-empty" class="muted">
+            Connect to browse scripts on the microSD card. Click Run to configure and queue a script,
+            or Open / Edit to inspect it in the editor.
           </p>
-        </div>
-        <p id="run-approval-note" class="callout callout-warn" hidden></p>
-        <p id="run-outcome-note" class="callout callout-ok" hidden></p>
+          <ul id="catalog-list" class="catalog-list"></ul>
+        </section>
 
-        <div class="checkbox-block">
-          <label class="checkbox-row">
-            <input id="live-confirm-tap-toggle" type="checkbox" checked disabled />
-            <span>Require physical GPIO0 button press before typing</span>
-          </label>
-          <p id="live-confirm-tap-hint" class="small muted">
-            Enabled by default. Uncheck while connected to run normal scripts, Quick Type, and Test
-            Label without pressing GPIO0 on the dongle (opt-in automatic UAC scripts still require a
-            physical button press; save in BLE_EDIT Config Editor to persist across reboots).
+        <section id="script-runner-card" class="card">
+          <div class="card-header">
+            <h2>Run Catalog Script</h2>
+            <span class="chip">run_catalog_script</span>
+          </div>
+          <p id="runner-empty" class="muted">
+            Select a script from the MicroSD Catalog and click <strong>Run</strong> to configure
+            parameters, execution options, and review disclosures.
           </p>
-        </div>
 
-        <p class="safety-note">
-          <strong>STOP semantics:</strong> STOP cancels further keystrokes from the dongle only (it
-          cannot stop a script already running on the host). BLE disconnect also cancels any active
-          or awaiting action and never replays on reconnect.
-        </p>
-      </section>
+          <form id="script-runner-form" class="stack" hidden novalidate>
+            <div class="runner-summary">
+              <div class="catalog-item-header">
+                <strong id="runner-script-name">--</strong>
+                <div class="catalog-tags">
+                  <span id="runner-os-badge" class="chip">Any</span>
+                  <span id="runner-mode-badge" class="chip">hid_raw</span>
+                  <span id="runner-admin-badge" class="badge badge-warn" hidden>Admin</span>
+                  <span id="runner-autouac-badge" class="badge badge-danger" hidden>Auto-UAC</span>
+                </div>
+              </div>
+              <div id="runner-script-filename" class="catalog-file">--</div>
+              <p id="runner-script-desc" class="catalog-desc muted"></p>
+            </div>
 
-      <section class="card">
-        <div class="card-header">
-          <h2>MicroSD Catalog</h2>
-          <span id="catalog-count" class="chip">0</span>
-        </div>
-        <p id="catalog-empty" class="muted">
-          Connect to browse scripts on the microSD card. Click Run to configure and queue a script,
-          or Open / Edit to inspect it in the editor.
-        </p>
-        <ul id="catalog-list" class="catalog-list"></ul>
-      </section>
+            <div id="runner-auto-uac-banner" class="banner banner-autouac" hidden>
+              <strong id="runner-auto-uac-title">Includes automatic UAC approval</strong>
+              <p class="small">
+                Requires a fresh physical button press on the dongle. The dongle cannot identify the
+                UAC dialog, verify which program requested elevation, or confirm that elevation
+                succeeded. Credential prompts still require the operator at the PC.
+              </p>
+            </div>
 
-      <section id="script-runner-card" class="card">
-        <div class="card-header">
-          <h2>Run Catalog Script</h2>
-          <span class="chip">run_catalog_script</span>
-        </div>
-        <p id="runner-empty" class="muted">
-          Select a script from the MicroSD Catalog and click <strong>Run</strong> to configure
-          parameters, execution options, and review disclosures.
-        </p>
+            <div id="runner-params-section" class="stack" hidden>
+              <span class="field-label">Script Parameters</span>
+              <div id="runner-params-container" class="stack"></div>
+            </div>
 
-        <form id="script-runner-form" class="stack" hidden novalidate>
-          <div class="runner-summary">
-            <div class="catalog-item-header">
-              <strong id="runner-script-name">--</strong>
-              <div class="catalog-tags">
-                <span id="runner-os-badge" class="chip">Any</span>
-                <span id="runner-mode-badge" class="chip">hid_raw</span>
-                <span id="runner-admin-badge" class="badge badge-warn" hidden>Admin</span>
-                <span id="runner-autouac-badge" class="badge badge-danger" hidden>Auto-UAC</span>
+            <div class="runner-options">
+              <label class="toggle-row" for="runner-append-enter">
+                <input id="runner-append-enter" type="checkbox" />
+                <span><strong>Press Enter after typing</strong> (<code>appendEnter</code>)</span>
+              </label>
+              <p id="runner-enter-hint" class="muted small">
+                Explicitly controls whether Enter is sent after typing (independent of
+                <code>keepOpen</code>).
+              </p>
+
+              <div id="runner-multiline-row" class="runner-option-sub" hidden>
+                <label class="toggle-row" for="runner-allow-multiline">
+                  <input id="runner-allow-multiline" type="checkbox" />
+                  <span><strong>Allow multiline</strong> (<code>allowMultiline</code>)</span>
+                </label>
+                <p class="muted small">
+                  Applies to <code>hid_raw</code> snippets. Trailing newlines are stripped so they
+                  never submit unexpectedly unless Press Enter is checked.
+                </p>
               </div>
             </div>
-            <div id="runner-script-filename" class="catalog-file">--</div>
-            <p id="runner-script-desc" class="catalog-desc muted"></p>
-          </div>
 
-          <div id="runner-auto-uac-banner" class="banner banner-autouac" hidden>
-            <strong id="runner-auto-uac-title">Includes automatic UAC approval</strong>
-            <p class="small">
-              Requires a fresh physical button press on the dongle. The dongle cannot identify the
-              UAC dialog, verify which program requested elevation, or confirm that elevation
-              succeeded. Credential prompts still require the operator at the PC.
-            </p>
-          </div>
+            <p id="runner-error" class="field-error" hidden></p>
+            <button id="submit-runner-btn" type="submit" class="btn btn-primary" disabled>
+              Queue / Run Script
+            </button>
+          </form>
+        </section>
+      </div>
 
-          <div id="runner-params-section" class="stack" hidden>
-            <span class="field-label">Script Parameters</span>
-            <div id="runner-params-container" class="stack"></div>
+      <!-- TAB 2: QUICK INPUT -->
+      <div
+        id="tab-panel-input"
+        class="tab-panel grid"
+        role="tabpanel"
+        aria-labelledby="tab-btn-input"
+        hidden
+      >
+        <section id="quick-keys-card" class="card">
+          <div class="card-header">
+            <h2>Quick Keys &amp; Combos</h2>
+            <span class="chip">send_key_combo</span>
           </div>
+          <p class="callout callout-info">
+            Emulates single keys and multi-key combos over USB HID (works with or without a microSD
+            card). For multi-step macros with pauses, use <code>.ducky</code> scripts in
+            <code>/scripts/</code>.
+          </p>
 
-          <div class="runner-options">
-            <label class="toggle-row" for="runner-append-enter">
-              <input id="runner-append-enter" type="checkbox" />
-              <span><strong>Press Enter after typing</strong> (<code>appendEnter</code>)</span>
+          <div id="quick-keys-grid" class="stack">
+            <details class="accordion-section" open>
+              <summary class="accordion-summary">
+                <span>System &amp; Security</span>
+                <span class="muted small">Ctrl+Alt+Del, Win+L, Task Mgr</span>
+              </summary>
+              <div class="accordion-body quick-keys-grid">
+                <button type="button" class="btn btn-small btn-warn quick-key-btn" data-combo="CTRL+ALT+DELETE" disabled>Ctrl+Alt+Del</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="CTRL+SHIFT+ESC" disabled>Ctrl+Shift+Esc</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+L" disabled>Win+L</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+R" disabled>Win+R</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+D" disabled>Win+D</button>
+              </div>
+            </details>
+
+            <details class="accordion-section" open>
+              <summary class="accordion-summary">
+                <span>Window &amp; Navigation</span>
+                <span class="muted small">Alt+Tab, Esc, Enter, Arrows</span>
+              </summary>
+              <div class="accordion-body quick-keys-grid">
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ALT+TAB" disabled>Alt+Tab</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ALT+F4" disabled>Alt+F4</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ESC" disabled>Esc</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="TAB" disabled>Tab</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ENTER" disabled>Enter</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="SPACE" disabled>Space</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="UP" disabled>&uarr;</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="DOWN" disabled>&darr;</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="LEFT" disabled>&larr;</button>
+                <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="RIGHT" disabled>&rarr;</button>
+              </div>
+            </details>
+
+            <details class="accordion-section">
+              <summary class="accordion-summary">
+                <span>Function Keys &amp; Custom Combo</span>
+                <span class="muted small">F1–F12 + custom</span>
+              </summary>
+              <div class="accordion-body stack">
+                <div class="quick-keys-grid">
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F1" disabled>F1</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F2" disabled>F2</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F5" disabled>F5</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F8" disabled>F8</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F10" disabled>F10</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F11" disabled>F11</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F12" disabled>F12</button>
+                  <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="DELETE" disabled>Del</button>
+                </div>
+                <form id="custom-combo-form" class="combo-custom-row" novalidate>
+                  <label for="custom-combo-input" class="sr-only">Custom key combo</label>
+                  <input
+                    id="custom-combo-input"
+                    type="text"
+                    maxlength="64"
+                    autocomplete="off"
+                    autocapitalize="off"
+                    spellcheck="false"
+                    placeholder="Custom combo, e.g. CTRL+SHIFT+N or GUI+E"
+                  />
+                  <button id="submit-custom-combo-btn" type="submit" class="btn btn-small btn-primary" disabled>
+                    Send Combo
+                  </button>
+                </form>
+              </div>
+            </details>
+          </div>
+          <p id="quick-keys-error" class="field-error" hidden></p>
+        </section>
+
+        <section id="quick-type-card" class="card">
+          <div class="card-header">
+            <h2>Quick Type</h2>
+            <span class="chip">quick_type</span>
+          </div>
+          <p class="callout callout-info">
+            Types printable ASCII directly into the active window on the host PC. Never includes
+            automatic UAC approval.
+          </p>
+          <form id="quick-type-form" class="stack" novalidate>
+            <label for="quick-type-input" class="field-label">
+              Printable ASCII text (1–4096 bytes)
             </label>
-            <p id="runner-enter-hint" class="muted small">
-              Explicitly controls whether Enter is sent after typing (independent of
-              <code>keepOpen</code>).
-            </p>
+            <textarea
+              id="quick-type-input"
+              name="text"
+              class="code-editor quick-type-editor"
+              rows="4"
+              spellcheck="false"
+              placeholder="Type printable ASCII text to send as HID keystrokes..."
+            ></textarea>
+            <div class="field-meta">
+              <span id="quick-type-counter" class="byte-counter">0 / 4096 ASCII bytes</span>
+            </div>
 
-            <div id="runner-multiline-row" class="runner-option-sub" hidden>
-              <label class="toggle-row" for="runner-allow-multiline">
-                <input id="runner-allow-multiline" type="checkbox" />
+            <div class="runner-options">
+              <label class="toggle-row" for="quick-type-append-enter">
+                <input id="quick-type-append-enter" type="checkbox" />
+                <span><strong>Press Enter after typing</strong> (<code>appendEnter</code>)</span>
+              </label>
+              <label class="toggle-row" for="quick-type-allow-multiline">
+                <input id="quick-type-allow-multiline" type="checkbox" />
                 <span><strong>Allow multiline</strong> (<code>allowMultiline</code>)</span>
               </label>
               <p class="muted small">
-                Applies to <code>hid_raw</code> snippets. Trailing newlines are stripped so they
-                never submit unexpectedly unless Press Enter is checked.
+                When multiline is enabled, trailing newlines are automatically stripped so they never
+                submit unexpectedly unless Press Enter is checked.
               </p>
             </div>
-          </div>
 
-          <p id="runner-error" class="field-error" hidden></p>
-          <button id="submit-runner-btn" type="submit" class="btn btn-primary" disabled>
-            Queue / Run Script
-          </button>
-        </form>
-      </section>
-
-      <section id="quick-type-card" class="card">
-        <div class="card-header">
-          <h2>Quick Type</h2>
-          <span class="chip">quick_type</span>
-        </div>
-        <p class="callout callout-info">
-          Types printable ASCII directly into the active window on the host PC. Never includes
-          automatic UAC approval.
-        </p>
-        <form id="quick-type-form" class="stack" novalidate>
-          <label for="quick-type-input" class="field-label">
-            Printable ASCII text (1–4096 bytes)
-          </label>
-          <textarea
-            id="quick-type-input"
-            name="text"
-            class="code-editor quick-type-editor"
-            rows="4"
-            spellcheck="false"
-            placeholder="Type printable ASCII text to send as HID keystrokes..."
-          ></textarea>
-          <div class="field-meta">
-            <span id="quick-type-counter" class="byte-counter">0 / 4096 ASCII bytes</span>
-          </div>
-
-          <div class="runner-options">
-            <label class="toggle-row" for="quick-type-append-enter">
-              <input id="quick-type-append-enter" type="checkbox" />
-              <span><strong>Press Enter after typing</strong> (<code>appendEnter</code>)</span>
-            </label>
-            <label class="toggle-row" for="quick-type-allow-multiline">
-              <input id="quick-type-allow-multiline" type="checkbox" />
-              <span><strong>Allow multiline</strong> (<code>allowMultiline</code>)</span>
-            </label>
-            <p class="muted small">
-              When multiline is enabled, trailing newlines are automatically stripped so they never
-              submit unexpectedly unless Press Enter is checked.
-            </p>
-          </div>
-
-          <p id="quick-type-error" class="field-error" hidden></p>
-          <button id="submit-quick-type-btn" type="submit" class="btn btn-primary" disabled>
-            Queue Quick Type
-          </button>
-        </form>
-      </section>
-
-      <section id="quick-keys-card" class="card">
-        <div class="card-header">
-          <h2>Quick Keys &amp; Combos</h2>
-          <span class="chip">send_key_combo</span>
-        </div>
-        <p class="callout callout-info">
-          Emulates single keys and multi-key combos over USB HID (works with or without a microSD
-          card). For multi-step macros with pauses, use <code>.ducky</code> scripts in
-          <code>/scripts/</code>.
-        </p>
-        <div id="quick-keys-grid" class="quick-keys-grid">
-          <button type="button" class="btn btn-small btn-warn quick-key-btn" data-combo="CTRL+ALT+DELETE" disabled>Ctrl+Alt+Del</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="CTRL+SHIFT+ESC" disabled>Ctrl+Shift+Esc</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+L" disabled>Win+L</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+R" disabled>Win+R</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+D" disabled>Win+D</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ALT+TAB" disabled>Alt+Tab</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ALT+F4" disabled>Alt+F4</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ESC" disabled>Esc</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="TAB" disabled>Tab</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ENTER" disabled>Enter</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="SPACE" disabled>Space</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F2" disabled>F2</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F12" disabled>F12</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="UP" disabled>&uarr;</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="DOWN" disabled>&darr;</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="LEFT" disabled>&larr;</button>
-          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="RIGHT" disabled>&rarr;</button>
-        </div>
-        <form id="custom-combo-form" class="combo-custom-row" novalidate>
-          <label for="custom-combo-input" class="sr-only">Custom key combo</label>
-          <input
-            id="custom-combo-input"
-            type="text"
-            maxlength="64"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-            placeholder="Custom combo, e.g. CTRL+SHIFT+N or GUI+E"
-          />
-          <button id="submit-custom-combo-btn" type="submit" class="btn btn-small btn-primary" disabled>
-            Send Combo
-          </button>
-        </form>
-        <p id="quick-keys-error" class="field-error" hidden></p>
-      </section>
-
-      <section class="card">
-        <div class="card-header">
-          <h2>Test Label Smoke Action</h2>
-          <span class="chip">type_test_label</span>
-        </div>
-        <p class="callout callout-info">
-          Requires a fresh physical button press on the dongle; will NOT press Enter.
-        </p>
-        <form id="test-label-form" class="stack" novalidate>
-          <label for="test-label-input" class="field-label">
-            Single-line printable ASCII label (1–64 bytes)
-          </label>
-          <input
-            id="test-label-input"
-            name="label"
-            type="text"
-            maxlength="64"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-            placeholder="Hello-Dongle-01"
-            required
-          />
-          <div class="field-meta">
-            <span id="label-counter" class="muted">0 / 64 ASCII bytes</span>
-          </div>
-          <p id="label-error" class="field-error" hidden></p>
-          <button id="submit-label-btn" type="submit" class="btn btn-primary" disabled>
-            Queue Test Label (Confirm on Dongle)
-          </button>
-        </form>
-      </section>
-
-      <section id="edit-card" class="card card-wide">
-        <div class="card-header card-header-wrap">
-          <div class="header-title-group">
-            <h2>BLE Edit Mode &amp; Script Editor</h2>
-            <span id="editor-mode-chip" class="badge badge-muted">Read-Only Preview</span>
-          </div>
-          <button id="toggle-edit-mode-btn" type="button" class="btn btn-warn" disabled>
-            Enter BLE_EDIT
-          </button>
-        </div>
-
-        <div id="ble-edit-banner" class="banner banner-warn" hidden>
-          <strong>BLE_EDIT Active:</strong> USB Mass Storage is detached on the PC while the dongle
-          writes to the microSD card. Disconnecting BLE automatically returns the dongle to
-          <code>RUN</code> mode, discards incomplete writes, and never replays them on reconnect.
-        </div>
-
-        <div class="editor-path-bar">
-          <label for="editor-path-input" class="sr-only">Editable file path</label>
-          <input
-            id="editor-path-input"
-            type="text"
-            value="/scripts/sample-readme.txt"
-            autocomplete="off"
-            autocapitalize="off"
-            spellcheck="false"
-            placeholder="/scripts/my-script.ps1"
-            disabled
-          />
-          <div class="editor-path-actions">
-            <button id="load-file-btn" type="button" class="btn btn-small btn-secondary" disabled>
-              Load
+            <p id="quick-type-error" class="field-error" hidden></p>
+            <button id="submit-quick-type-btn" type="submit" class="btn btn-primary" disabled>
+              Queue Quick Type
             </button>
-            <button id="load-sidecar-btn" type="button" class="btn btn-small btn-secondary" disabled>
-              Sidecar .json
-            </button>
-            <button id="new-script-btn" type="button" class="btn btn-small btn-secondary" disabled>
-              New Script
-            </button>
-            <label id="upload-file-label" class="btn btn-small btn-secondary file-upload-btn is-disabled">
-              <span>Upload Local</span>
-              <input id="editor-file-upload" type="file" disabled />
-            </label>
-          </div>
-        </div>
+          </form>
 
-        <label for="editor-content" class="sr-only">File content</label>
-        <textarea
-          id="editor-content"
-          class="code-editor"
-          rows="10"
-          spellcheck="false"
-          placeholder="Click any script in the MicroSD Catalog to preview (RUN) or edit (BLE_EDIT)..."
-          readonly
-        ></textarea>
+          <details class="accordion-section">
+            <summary class="accordion-summary">
+              <span>Test Label Smoke Action (<code>type_test_label</code>)</span>
+              <span class="muted small">1–64 B, no Enter</span>
+            </summary>
+            <div class="accordion-body stack">
+              <p class="callout callout-info">
+                Requires a fresh physical button press on the dongle when confirmation is enabled;
+                will NOT press Enter.
+              </p>
+              <form id="test-label-form" class="stack" novalidate>
+                <label for="test-label-input" class="field-label">
+                  Single-line printable ASCII label (1–64 bytes)
+                </label>
+                <input
+                  id="test-label-input"
+                  name="label"
+                  type="text"
+                  maxlength="64"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                  placeholder="Hello-Dongle-01"
+                  required
+                />
+                <div class="field-meta">
+                  <span id="label-counter" class="muted">0 / 64 ASCII bytes</span>
+                </div>
+                <p id="label-error" class="field-error" hidden></p>
+                <button id="submit-label-btn" type="submit" class="btn btn-primary" disabled>
+                  Queue Test Label
+                </button>
+              </form>
+            </div>
+          </details>
+        </section>
+      </div>
 
-        <div class="editor-footer">
-          <div class="editor-meta">
-            <span id="editor-byte-counter" class="byte-counter">0 / 12288 bytes</span>
-            <span id="editor-status" class="muted small">Connect to browse or edit files.</span>
-          </div>
-          <div class="editor-actions">
-            <button id="save-file-btn" type="button" class="btn btn-primary" disabled>
-              Save File
-            </button>
-            <button id="delete-file-btn" type="button" class="btn btn-danger-outline" disabled>
-              Delete File
+      <!-- TAB 3: FILES & DRIVES -->
+      <div
+        id="tab-panel-files"
+        class="tab-panel grid"
+        role="tabpanel"
+        aria-labelledby="tab-btn-files"
+        hidden
+      >
+        <section id="edit-card" class="card card-wide">
+          <div class="card-header card-header-wrap">
+            <div class="header-title-group">
+              <h2>BLE Edit Mode &amp; Script Editor</h2>
+              <span id="editor-mode-chip" class="badge badge-muted">Read-Only Preview</span>
+            </div>
+            <button id="toggle-edit-mode-btn" type="button" class="btn btn-warn" disabled>
+              Enter BLE_EDIT
             </button>
           </div>
-        </div>
-        <p id="editor-error" class="field-error" hidden></p>
 
-        <details id="config-editor-details" class="config-drawer">
-          <summary class="config-drawer-summary">
-            <span>Dongle Config Editor (<code>/config.json</code>)</span>
-            <span id="config-mode-hint" class="muted small">Read-only in RUN</span>
-          </summary>
-          <form id="config-editor-form" class="config-form" novalidate>
-            <div class="config-grid">
-              <label class="config-field">
-                <span class="field-label">Device Name</span>
-                <input id="cfg-device-name" type="text" maxlength="32" disabled />
-              </label>
-              <label class="config-field">
-                <span class="field-label">Volume Label</span>
-                <input id="cfg-volume-label" type="text" maxlength="11" disabled />
-              </label>
-              <label class="config-field">
-                <span class="field-label">Key Delay (ms, 2–100)</span>
-                <input id="cfg-key-delay" type="number" min="2" max="100" step="1" disabled />
-              </label>
-              <label class="config-field">
-                <span class="field-label">Shell Delay (ms, 100–5000)</span>
-                <input id="cfg-shell-delay" type="number" min="100" max="5000" step="10" disabled />
-              </label>
-              <label class="config-field">
-                <span class="field-label">UAC Delay (ms, 500–10000)</span>
-                <input id="cfg-uac-delay" type="number" min="500" max="10000" step="50" disabled />
-              </label>
-              <label class="config-field">
-                <span class="field-label">CMD Ready Delay (ms, 100–10000)</span>
-                <input id="cfg-cmd-ready-delay" type="number" min="100" max="10000" step="50" disabled />
-              </label>
-              <label class="config-field">
-                <span class="field-label">Line Delay (ms, 0–500)</span>
-                <input id="cfg-line-delay" type="number" min="0" max="500" step="5" disabled />
-              </label>
-              <label class="config-field config-checkbox-field">
-                <input id="cfg-confirm-tap" type="checkbox" disabled />
-                <span class="field-label">Require Physical Confirm Tap</span>
+          <div id="ble-edit-banner" class="banner banner-warn" hidden>
+            <strong>BLE_EDIT Active:</strong> USB Mass Storage is detached on the PC while the dongle
+            writes to the microSD card. Disconnecting BLE automatically returns the dongle to
+            <code>RUN</code> mode, discards incomplete writes, and never replays them on reconnect.
+          </div>
+
+          <div class="editor-path-bar">
+            <label for="editor-path-input" class="sr-only">Editable file path</label>
+            <input
+              id="editor-path-input"
+              type="text"
+              value="/scripts/sample-readme.txt"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              placeholder="/scripts/my-script.ps1"
+              disabled
+            />
+            <div class="editor-path-actions">
+              <button id="load-file-btn" type="button" class="btn btn-small btn-secondary" disabled>
+                Load
+              </button>
+              <button id="load-sidecar-btn" type="button" class="btn btn-small btn-secondary" disabled>
+                Sidecar .json
+              </button>
+              <button id="new-script-btn" type="button" class="btn btn-small btn-secondary" disabled>
+                New Script
+              </button>
+              <label id="upload-file-label" class="btn btn-small btn-secondary file-upload-btn is-disabled">
+                <span>Upload Local</span>
+                <input id="editor-file-upload" type="file" disabled />
               </label>
             </div>
-            <div class="config-actions">
-              <span id="config-status" class="muted small"></span>
-              <button id="save-config-btn" type="submit" class="btn btn-primary" disabled>
-                Save Config
+          </div>
+
+          <label for="editor-content" class="sr-only">File content</label>
+          <textarea
+            id="editor-content"
+            class="code-editor"
+            rows="10"
+            spellcheck="false"
+            placeholder="Click any script in the MicroSD Catalog to preview (RUN) or edit (BLE_EDIT)..."
+            readonly
+          ></textarea>
+
+          <div class="editor-footer">
+            <div class="editor-meta">
+              <span id="editor-byte-counter" class="byte-counter">0 / 12288 bytes</span>
+              <span id="editor-status" class="muted small">Connect to browse or edit files.</span>
+            </div>
+            <div class="editor-actions">
+              <button id="save-file-btn" type="button" class="btn btn-primary" disabled>
+                Save File
+              </button>
+              <button id="delete-file-btn" type="button" class="btn btn-danger-outline" disabled>
+                Delete File
               </button>
             </div>
-          </form>
-        </details>
-      </section>
-
-      <section id="usb-write-card" class="card card-wide">
-        <div class="card-header card-header-wrap">
-          <div class="header-title-group">
-            <h2>USB Write Mode &amp; Safe-Eject Handoff</h2>
-            <span id="usb-write-chip" class="badge badge-muted">Disconnected</span>
           </div>
-          <button id="toggle-usb-write-btn" type="button" class="btn btn-warn" disabled>
-            Enter USB_WRITE
-          </button>
-        </div>
+          <p id="editor-error" class="field-error" hidden></p>
 
-        <div id="usb-write-banner" class="banner banner-warn" hidden></div>
+          <details id="config-editor-details" class="config-drawer">
+            <summary class="config-drawer-summary">
+              <span>Dongle Config Editor (<code>/config.json</code>)</span>
+              <span id="config-mode-hint" class="muted small">Read-only in RUN</span>
+            </summary>
+            <form id="config-editor-form" class="config-form" novalidate>
+              <div class="config-grid">
+                <label class="config-field">
+                  <span class="field-label">Device Name</span>
+                  <input id="cfg-device-name" type="text" maxlength="32" disabled />
+                </label>
+                <label class="config-field">
+                  <span class="field-label">Volume Label</span>
+                  <input id="cfg-volume-label" type="text" maxlength="11" disabled />
+                </label>
+                <label class="config-field">
+                  <span class="field-label">Key Delay (ms, 2–100)</span>
+                  <input id="cfg-key-delay" type="number" min="2" max="100" step="1" disabled />
+                </label>
+                <label class="config-field">
+                  <span class="field-label">Shell Delay (ms, 100–5000)</span>
+                  <input id="cfg-shell-delay" type="number" min="100" max="5000" step="10" disabled />
+                </label>
+                <label class="config-field">
+                  <span class="field-label">UAC Delay (ms, 500–10000)</span>
+                  <input id="cfg-uac-delay" type="number" min="500" max="10000" step="50" disabled />
+                </label>
+                <label class="config-field">
+                  <span class="field-label">CMD Ready Delay (ms, 100–10000)</span>
+                  <input id="cfg-cmd-ready-delay" type="number" min="100" max="10000" step="50" disabled />
+                </label>
+                <label class="config-field">
+                  <span class="field-label">Line Delay (ms, 0–500)</span>
+                  <input id="cfg-line-delay" type="number" min="0" max="500" step="5" disabled />
+                </label>
+                <label class="config-field config-checkbox-field">
+                  <input id="cfg-confirm-tap" type="checkbox" disabled />
+                  <span class="field-label">Require Physical Confirm Tap</span>
+                </label>
+              </div>
+              <div class="config-actions">
+                <span id="config-status" class="muted small"></span>
+                <button id="save-config-btn" type="submit" class="btn btn-primary" disabled>
+                  Save Config
+                </button>
+              </div>
+            </form>
+          </details>
+        </section>
 
-        <dl class="kv-grid kv-grid-wide">
-          <dt>Safe-Eject Handoff</dt>
-          <dd id="usb-safe-eject-status">--</dd>
-          <dt>USB_WRITE Gate</dt>
-          <dd id="usb-write-gate-status">--</dd>
-          <dt>onStartStop Telemetry</dt>
-          <dd id="usb-startstop-telemetry">--</dd>
-        </dl>
+        <section id="usb-write-card" class="card card-wide">
+          <details id="usb-write-details" class="accordion-section accordion-card">
+            <summary class="accordion-summary">
+              <div class="header-title-group">
+                <h2>USB Write Mode &amp; Safe-Eject Handoff</h2>
+                <span id="usb-write-chip" class="badge badge-muted">Disconnected</span>
+              </div>
+              <span class="muted small">Mount TDONGLE Read-Write on PC</span>
+            </summary>
+            <div class="accordion-body stack">
+              <div class="card-header card-header-wrap">
+                <span class="muted small">
+                  Unmounts ESP32 VFS and exposes the microSD card as a writable USB drive on the host
+                  PC. Reclaiming <code>RUN</code> mode strictly requires safely ejecting
+                  <code>TDONGLE</code> on the PC first.
+                </span>
+                <button id="toggle-usb-write-btn" type="button" class="btn btn-warn" disabled>
+                  Enter USB_WRITE
+                </button>
+              </div>
 
-        <p id="usb-write-note" class="muted small">
-          Unmounts ESP32 VFS and exposes the microSD card as a writable USB drive on the host PC
-          (use a spare microSD card for initial tests). Reclaiming <code>RUN</code> mode strictly
-          requires safely ejecting <code>TDONGLE</code> on the PC first — no fixed-delay timer
-          fallback is used.
-        </p>
-        <p id="usb-write-error" class="field-error" hidden></p>
-      </section>
+              <div id="usb-write-banner" class="banner banner-warn" hidden></div>
 
-      <section class="card card-wide">
-        <div class="card-header">
-          <h2>Dongle Info, Negotiated Frame Size &amp; Button Guide</h2>
-        </div>
-        <dl class="kv-grid kv-grid-wide">
-          <dt>BLE Name</dt>
-          <dd id="info-ble-name">--</dd>
-          <dt>Active Chunk</dt>
-          <dd id="info-chunk-size">20 B</dd>
-          <dt>Negotiated MTU</dt>
-          <dd id="info-negotiated-mtu">--</dd>
-          <dt>Max Supported Chunk</dt>
-          <dd id="info-max-chunk">20 B</dd>
-          <dt>Wire Limit</dt>
-          <dd id="info-wire-limit">24576 B</dd>
-          <dt>File Limit</dt>
-          <dd id="info-file-limit">12288 B</dd>
-          <dt>Volume Label</dt>
-          <dd id="info-volume-label">--</dd>
-          <dt>Key Delay</dt>
-          <dd id="info-key-delay">--</dd>
-          <dt>Physical Confirm</dt>
-          <dd id="info-confirm-tap">--</dd>
-        </dl>
+              <dl class="kv-grid kv-grid-wide">
+                <dt>Safe-Eject Handoff</dt>
+                <dd id="usb-safe-eject-status">--</dd>
+                <dt>USB_WRITE Gate</dt>
+                <dd id="usb-write-gate-status">--</dd>
+                <dt>onStartStop Telemetry</dt>
+                <dd id="usb-startstop-telemetry">--</dd>
+              </dl>
 
-        <div class="mtu-optin-box">
-          <label class="toggle-row" for="larger-frames-toggle">
-            <input id="larger-frames-toggle" type="checkbox" disabled />
-            <span><strong>Use Negotiated Larger Frames (&gt;20 B)</strong></span>
-          </label>
-          <p id="frame-size-hint" class="muted small">
-            20 B baseline active by default on every new BLE connection. Enable after connect when
-            the device reports maxSupportedChunkBytes &gt; 20.
-          </p>
-        </div>
+              <p id="usb-write-error" class="field-error" hidden></p>
+            </div>
+          </details>
+        </section>
+      </div>
 
-        <p class="muted small">
-          <strong>GPIO0 Button:</strong> Short press (&lt;1s) cycles LCD page • Hold 2.5–4.5s opens
-          60s pairing window with 6-digit passkey • Hold &ge;8s clears all BLE bonds.
-        </p>
-      </section>
+      <!-- TAB 4: DEVICE & LOG -->
+      <div
+        id="tab-panel-device"
+        class="tab-panel grid"
+        role="tabpanel"
+        aria-labelledby="tab-btn-device"
+        hidden
+      >
+        <section class="card card-wide">
+          <div class="card-header">
+            <h2>Session Event Log</h2>
+            <button id="clear-log-btn" type="button" class="btn btn-small btn-secondary">Clear</button>
+          </div>
+          <ul id="event-log" class="log-list"></ul>
+        </section>
 
-      <section class="card card-wide">
-        <div class="card-header">
-          <h2>Session Event Log</h2>
-          <button id="clear-log-btn" type="button" class="btn btn-small btn-secondary">Clear</button>
-        </div>
-        <ul id="event-log" class="log-list"></ul>
-      </section>
+        <section class="card card-wide">
+          <details class="accordion-section accordion-card" open>
+            <summary class="accordion-summary">
+              <h2>Dongle Info &amp; Negotiated Frame Size</h2>
+              <span class="muted small">MTU, chunk size &amp; limits</span>
+            </summary>
+            <div class="accordion-body stack">
+              <dl class="kv-grid kv-grid-wide">
+                <dt>BLE Name</dt>
+                <dd id="info-ble-name">--</dd>
+                <dt>Active Chunk</dt>
+                <dd id="info-chunk-size">20 B</dd>
+                <dt>Negotiated MTU</dt>
+                <dd id="info-negotiated-mtu">--</dd>
+                <dt>Max Supported Chunk</dt>
+                <dd id="info-max-chunk">20 B</dd>
+                <dt>Wire Limit</dt>
+                <dd id="info-wire-limit">24576 B</dd>
+                <dt>File Limit</dt>
+                <dd id="info-file-limit">12288 B</dd>
+                <dt>Volume Label</dt>
+                <dd id="info-volume-label">--</dd>
+                <dt>Key Delay</dt>
+                <dd id="info-key-delay">--</dd>
+                <dt>Physical Confirm</dt>
+                <dd id="info-confirm-tap">--</dd>
+              </dl>
+
+              <div class="mtu-optin-box">
+                <label class="toggle-row" for="larger-frames-toggle">
+                  <input id="larger-frames-toggle" type="checkbox" disabled />
+                  <span><strong>Use Negotiated Larger Frames (&gt;20 B)</strong></span>
+                </label>
+                <p id="frame-size-hint" class="muted small">
+                  20 B baseline active by default on every new BLE connection. Enable after connect
+                  when the device reports maxSupportedChunkBytes &gt; 20.
+                </p>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <section class="card card-wide">
+          <details class="accordion-section accordion-card">
+            <summary class="accordion-summary">
+              <h2>GPIO0 Button Guide</h2>
+              <span class="muted small">Page, Pairing &amp; Bond Reset</span>
+            </summary>
+            <div class="accordion-body">
+              <p class="muted small">
+                <strong>GPIO0 Button:</strong> Short press (&lt;1s) cycles LCD page • Hold 2.5–4.5s
+                opens 60s pairing window with 6-digit passkey • Hold &ge;8s clears all BLE bonds •
+                Press while typing or delivering shell to immediately abort &amp; release all keys.
+              </p>
+            </div>
+          </details>
+        </section>
+      </div>
     </main>
   </body>
 </html>
