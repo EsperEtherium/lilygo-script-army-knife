@@ -2362,6 +2362,8 @@ void test_ducky_script_parser_and_macro_execution_with_abort(void) {
   TEST_ASSERT_EQUAL_STRING("hid_macro", execModeToString(entry.mode));
 
   const std::string ducky =
+      "# Header comment line\r\n"
+      "####### Section divider comment #######\r\n"
       "REM Demo macro with pauses and combos\r\n"
       "DEFAULT_DELAY 50\r\n"
       "CTRL-ALT DELETE\r\n"

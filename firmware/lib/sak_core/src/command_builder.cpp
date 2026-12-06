@@ -684,7 +684,8 @@ bool parseDuckyScript(const std::string& scriptContent,
     if (trimmed.empty()) {
       continue;
     }
-    if (trimmed.size() >= 2U && trimmed[0] == '/' && trimmed[1] == '/') {
+    if (trimmed[0] == '#' ||
+        (trimmed.size() >= 2U && trimmed[0] == '/' && trimmed[1] == '/')) {
       continue;
     }
 
