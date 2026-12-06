@@ -348,6 +348,36 @@ bool ActionDispatcher::submitAction(const ActionRequest& req,
         req, std::move(built), preview, needConfirm, nowMs, buttonCurrentlyHeld, outRunId, outErr);
   }
 
+  if (req.actionId == "send_key_combo") {
+    for (const auto& kv : req.params) {
+      if (kv.first != "combo") {
+        outErr = "Unsupported parameter for send_key_combo: " + kv.first;
+        return false;
+      }
+    }
+
+    std::string combo;
+    const ParamLookupResult comboLookup = findUniqueParam(req.params, "combo", combo);
+    if (comboLookup == ParamLookupResult::Missing) {
+      outErr = "Missing required parameter: combo";
+      return false;
+    }
+    if (comboLookup == ParamLookupResult::Duplicate) {
+      outErr = "Duplicate parameter: combo";
+      return false;
+    }
+
+    BuiltCommand built{};
+    if (!buildKeyComboCommand(combo, built, outErr)) {
+      return false;
+    }
+
+    const std::string preview = makeSingleLinePreview(combo, 32U);
+    const bool needConfirm = cfg_.requireConfirmTap;
+    return beginBuiltCommandRun(
+        req, std::move(built), preview, needConfirm, nowMs, buttonCurrentlyHeld, outRunId, outErr);
+  }
+
   outErr = "Action not allowlisted: " + req.actionId;
   return false;
 }

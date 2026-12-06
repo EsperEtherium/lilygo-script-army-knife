@@ -33,7 +33,7 @@ export const FRAME_ERROR_CODES = Object.freeze({
 const ALLOWED_FLAG_MASK = BLE_FRAME_FLAG_START | BLE_FRAME_FLAG_END;
 const MAX_SCRIPT_FILENAME_BYTES = 128;
 const SCRIPTS_PREFIX = '/scripts/';
-const EDITABLE_EXTENSIONS = new Set(['.ps1', '.bat', '.cmd', '.sh', '.txt', '.json']);
+const EDITABLE_EXTENSIONS = new Set(['.ps1', '.bat', '.cmd', '.sh', '.txt', '.ducky', '.json']);
 const PROTECTED_PATHS = new Set(['/config.json', '/.scriptknife-media.json']);
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 
@@ -1275,6 +1275,25 @@ export class ScriptKnifeBleClient {
       });
     }
 
+    if (actionId === 'send_key_combo') {
+      if (autoApproveUac) {
+        throw new BleCommandError('send_key_combo never allows autoApproveUac', 'INVALID_PARAMS');
+      }
+      const combo = typeof actionParams.combo === 'string' ? actionParams.combo.trim() : '';
+      if (combo.length === 0 || combo.length > 64) {
+        throw new BleCommandError(
+          "Parameter 'combo' must be a non-empty string (1..64 chars)",
+          'INVALID_PARAMS',
+        );
+      }
+      return this.sendCommand('submit_action', {
+        actionId: 'send_key_combo',
+        appendEnter: false,
+        allowMultiline: false,
+        params: { combo },
+      });
+    }
+
     if (actionId === 'run_catalog_script') {
       if (typeof filename !== 'string' || !isSafeScriptFilename(filename)) {
         throw new BleCommandError(
@@ -1336,6 +1355,15 @@ export class ScriptKnifeBleClient {
       params: { text },
       appendEnter,
       allowMultiline,
+    });
+  }
+
+  submitKeyCombo(combo) {
+    return this.submitAction({
+      actionId: 'send_key_combo',
+      params: { combo },
+      appendEnter: false,
+      allowMultiline: false,
     });
   }
 

@@ -215,6 +215,53 @@
         </form>
       </section>
 
+      <section id="quick-keys-card" class="card">
+        <div class="card-header">
+          <h2>Quick Keys &amp; Combos</h2>
+          <span class="chip">send_key_combo</span>
+        </div>
+        <p class="callout callout-info">
+          Emulates single keys and multi-key combos over USB HID (works with or without a microSD
+          card). For multi-step macros with pauses, use <code>.ducky</code> scripts in
+          <code>/scripts/</code>.
+        </p>
+        <div id="quick-keys-grid" class="quick-keys-grid">
+          <button type="button" class="btn btn-small btn-warn quick-key-btn" data-combo="CTRL+ALT+DELETE" disabled>Ctrl+Alt+Del</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="CTRL+SHIFT+ESC" disabled>Ctrl+Shift+Esc</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+L" disabled>Win+L</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+R" disabled>Win+R</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="GUI+D" disabled>Win+D</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ALT+TAB" disabled>Alt+Tab</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ALT+F4" disabled>Alt+F4</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ESC" disabled>Esc</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="TAB" disabled>Tab</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="ENTER" disabled>Enter</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="SPACE" disabled>Space</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F2" disabled>F2</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="F12" disabled>F12</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="UP" disabled>&uarr;</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="DOWN" disabled>&darr;</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="LEFT" disabled>&larr;</button>
+          <button type="button" class="btn btn-small btn-secondary quick-key-btn" data-combo="RIGHT" disabled>&rarr;</button>
+        </div>
+        <form id="custom-combo-form" class="combo-custom-row" novalidate>
+          <label for="custom-combo-input" class="sr-only">Custom key combo</label>
+          <input
+            id="custom-combo-input"
+            type="text"
+            maxlength="64"
+            autocomplete="off"
+            autocapitalize="off"
+            spellcheck="false"
+            placeholder="Custom combo, e.g. CTRL+SHIFT+N or GUI+E"
+          />
+          <button id="submit-custom-combo-btn" type="submit" class="btn btn-small btn-primary" disabled>
+            Send Combo
+          </button>
+        </form>
+        <p id="quick-keys-error" class="field-error" hidden></p>
+      </section>
+
       <section class="card">
         <div class="card-header">
           <h2>Test Label Smoke Action</h2>

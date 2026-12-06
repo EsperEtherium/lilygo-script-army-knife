@@ -206,6 +206,8 @@ const char* execModeToString(ExecMode mode) {
       return "hid_raw";
     case ExecMode::HidB64:
       return "hid_b64";
+    case ExecMode::HidMacro:
+      return "hid_macro";
   }
   return "hid_raw";
 }
@@ -244,7 +246,8 @@ bool isSupportedScriptFile(const std::string& filename) {
   if (!isSafeScriptFilename(filename)) {
     return false;
   }
-  static constexpr const char* kSupportedExts[] = {".ps1", ".bat", ".cmd", ".sh", ".txt"};
+  static constexpr const char* kSupportedExts[] = {
+      ".ps1", ".bat", ".cmd", ".sh", ".txt", ".ducky"};
   const std::string ext = extractLowerExtension(filename);
   return hasExtensionIn(ext, kSupportedExts, sizeof(kSupportedExts) / sizeof(kSupportedExts[0]));
 }
@@ -260,7 +263,8 @@ bool isSafeEditablePath(const std::string& path) {
   if (!isSafeScriptFilename(name)) {
     return false;
   }
-  static constexpr const char* kEditableExts[] = {".ps1", ".bat", ".cmd", ".sh", ".txt", ".json"};
+  static constexpr const char* kEditableExts[] = {
+      ".ps1", ".bat", ".cmd", ".sh", ".txt", ".ducky", ".json"};
   const std::string ext = extractLowerExtension(name);
   return hasExtensionIn(ext, kEditableExts, sizeof(kEditableExts) / sizeof(kEditableExts[0]));
 }
@@ -287,6 +291,11 @@ ScriptEntry makeDefaultScriptEntry(const std::string& filename, uint32_t sizeByt
     entry.mode = ExecMode::HidB64;
     entry.openShell = ShellOpenMode::TerminalShortcut;
     entry.keepOpen = true;
+  } else if (ext == ".ducky") {
+    entry.os = TargetOs::Any;
+    entry.mode = ExecMode::HidMacro;
+    entry.openShell = ShellOpenMode::ActiveWindow;
+    entry.keepOpen = false;
   } else {
     entry.os = TargetOs::Any;
     entry.mode = ExecMode::HidRaw;
@@ -319,6 +328,7 @@ bool applySidecarJson(ScriptEntry& entry, const std::string& json, std::string& 
       {"drive", ExecMode::Drive},
       {"hid_raw", ExecMode::HidRaw},
       {"hid_b64", ExecMode::HidB64},
+      {"hid_macro", ExecMode::HidMacro},
   };
   static constexpr EnumMapping<ShellOpenMode> kShellMap[] = {
       {"run_dialog", ShellOpenMode::RunDialog},

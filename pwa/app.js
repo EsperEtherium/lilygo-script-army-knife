@@ -82,6 +82,12 @@ const els = {
   quickTypeError: document.getElementById('quick-type-error'),
   submitQuickTypeBtn: document.getElementById('submit-quick-type-btn'),
 
+  quickKeysGrid: document.getElementById('quick-keys-grid'),
+  customComboForm: document.getElementById('custom-combo-form'),
+  customComboInput: document.getElementById('custom-combo-input'),
+  submitCustomComboBtn: document.getElementById('submit-custom-combo-btn'),
+  quickKeysError: document.getElementById('quick-keys-error'),
+
   editorModeChip: document.getElementById('editor-mode-chip'),
   toggleEditModeBtn: document.getElementById('toggle-edit-mode-btn'),
   bleEditBanner: document.getElementById('ble-edit-banner'),
@@ -350,6 +356,11 @@ function renderConnectionAndStatus() {
     !state.modeChanging;
   els.submitLabelBtn.disabled = !canQueueHid;
   els.submitQuickTypeBtn.disabled = !canQueueHid;
+  els.submitCustomComboBtn.disabled = !canQueueHid;
+  els.customComboInput.disabled = !canQueueHid;
+  for (const btn of els.quickKeysGrid.querySelectorAll('.quick-key-btn')) {
+    btn.disabled = !canQueueHid;
+  }
 
   const confirmTapVal =
     state.status?.requireConfirmTap ??
@@ -549,7 +560,7 @@ function updateEditorControls() {
 
   let errorMsg = state.editorErrorText;
   if (!errorMsg && connected && sdOk && path.length > 0 && !pathValid) {
-    errorMsg = 'Path must be /config.json or /scripts/<name>.(ps1|bat|cmd|sh|txt|json).';
+    errorMsg = 'Path must be /config.json or /scripts/<name>.(ps1|bat|cmd|sh|txt|ducky|json).';
   } else if (!errorMsg && overLimit) {
     errorMsg = `File content (${byteLen} bytes) exceeds ${maxFileBytes}-byte limit.`;
   }
@@ -1595,6 +1606,73 @@ async function handleSubmitQuickType(event) {
   }
 }
 
+async function handleSendKeyCombo(combo) {
+  if (
+    !bleClient.isConnected() ||
+    state.submitting ||
+    state.modeChanging ||
+    isBleEditMode() ||
+    isUsbWriteMode() ||
+    isRunActive(state.activeRun)
+  ) {
+    return;
+  }
+
+  const trimmed = String(combo || '').trim();
+  if (!trimmed) {
+    els.quickKeysError.hidden = false;
+    els.quickKeysError.textContent = 'Enter a key or combo such as CTRL+ALT+DELETE or GUI+L.';
+    return;
+  }
+
+  const epoch = state.sessionEpoch;
+  state.submitting = true;
+  els.quickKeysError.hidden = true;
+  els.quickKeysError.textContent = '';
+  renderConnectionAndStatus();
+  renderCatalog();
+  renderScriptRunner();
+
+  try {
+    const res = await bleClient.submitKeyCombo(trimmed);
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    const initialStage = res.stage || 'awaiting_button';
+    state.activeRun = {
+      runId: res.runId,
+      actionId: res.actionId || 'send_key_combo',
+      label: `Key Combo: ${trimmed}`,
+      stage: initialStage,
+      percent: 0,
+      includesAutoUac: false,
+      approvalKeystrokeSent: false,
+      detail:
+        initialStage === 'awaiting_button'
+          ? 'Awaiting physical button confirmation'
+          : `Sending ${trimmed}...`,
+    };
+    addLog(`Submitted send_key_combo (${trimmed}, run ${res.runId}).`, 'info');
+  } catch (err) {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    els.quickKeysError.hidden = false;
+    els.quickKeysError.textContent = err.message;
+    addLog(`Key combo rejected (${trimmed}): ${err.message}`, 'error');
+  } finally {
+    if (isStaleSession(epoch)) {
+      return;
+    }
+    state.submitting = false;
+    renderConnectionAndStatus();
+    renderRunState();
+    renderCatalog();
+    renderScriptRunner();
+    updateEditorControls();
+  }
+}
+
 async function handleToggleEditMode() {
   if (!bleClient.isConnected() || !isSdHealthy() || isUsbWriteMode() || isAnyEditOperationBusy()) {
     return;
@@ -1856,7 +1934,7 @@ async function handleLocalFileUpload(event) {
   const candidatePath = `/scripts/${file.name}`;
   if (!isSafeEditablePath(candidatePath)) {
     state.editorErrorText =
-      `Local file '${file.name}' cannot be uploaded: filename must match /scripts/<safe-name>.(ps1|bat|cmd|sh|txt|json) using ASCII letters, digits, '.', '_', or '-' only.`;
+      `Local file '${file.name}' cannot be uploaded: filename must match /scripts/<safe-name>.(ps1|bat|cmd|sh|txt|ducky|json) using ASCII letters, digits, '.', '_', or '-' only.`;
     addLog(state.editorErrorText, 'error');
     updateEditorControls();
     return;
@@ -2175,6 +2253,18 @@ els.runnerAllowMultiline.addEventListener('change', () => {
 els.quickTypeForm.addEventListener('submit', handleSubmitQuickType);
 els.quickTypeInput.addEventListener('input', updateQuickTypeUi);
 els.quickTypeAllowMultiline.addEventListener('change', updateQuickTypeUi);
+
+els.quickKeysGrid.addEventListener('click', (event) => {
+  const btn = event.target.closest('.quick-key-btn');
+  if (!btn || btn.disabled) {
+    return;
+  }
+  handleSendKeyCombo(btn.dataset.combo || '');
+});
+els.customComboForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  handleSendKeyCombo(els.customComboInput.value);
+});
 
 els.toggleEditModeBtn.addEventListener('click', handleToggleEditMode);
 els.toggleUsbWriteBtn.addEventListener('click', handleToggleUsbWrite);

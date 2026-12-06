@@ -206,14 +206,15 @@ class RecordingHidSink : public HidSink {
   bool isReady() const override { return ready; }
   void writeChar(char c) override { typed.push_back(c); }
   void sendEnter() override { ++enterCount; }
-  void sendCombo(uint8_t m1, uint8_t m2, uint8_t key) override {
-    combos.push_back({m1, m2, key});
+  void sendCombo(uint8_t m1, uint8_t m2, uint8_t key, uint8_t m3 = 0) override {
+    combos.push_back({m1, m2, m3, key});
   }
   void releaseAll() override { ++releaseAllCount; }
 
   struct ComboCall {
     uint8_t m1;
     uint8_t m2;
+    uint8_t m3;
     uint8_t key;
   };
 
@@ -2348,6 +2349,147 @@ void test_usb_write_requires_safe_eject_and_faults_on_remount_failure(void) {
   TEST_ASSERT_FALSE(modeCtrl.beginTransition(DeviceMode::BleEdit, false, err));
 }
 
+void test_ducky_script_parser_and_macro_execution_with_abort(void) {
+  TEST_ASSERT_TRUE(isSupportedScriptFile("demo-macro.ducky"));
+  TEST_ASSERT_TRUE(isSafeEditablePath("/scripts/demo-macro.ducky"));
+  const ScriptEntry entry = makeDefaultScriptEntry("demo-macro.ducky", 256);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ExecMode::HidMacro), static_cast<int>(entry.mode));
+  TEST_ASSERT_EQUAL_STRING("hid_macro", execModeToString(entry.mode));
+
+  const std::string ducky =
+      "REM Demo macro with pauses and combos\r\n"
+      "DEFAULT_DELAY 50\r\n"
+      "CTRL-ALT DELETE\r\n"
+      "DELAY 500\r\n"
+      "STRINGLN Hi\r\n"
+      "TAB\r\n"
+      "REPEAT 2\r\n";
+
+  std::vector<HidMacroStep> steps;
+  std::string err;
+  TEST_ASSERT_TRUE_MESSAGE(parseDuckyScript(ducky, steps, err), err.c_str());
+  // Expected:
+  // 0: CTRL+ALT+DEL
+  // 1: DELAY 500
+  // 2: DELAY 50 (default)
+  // 3: STRING "Hi"
+  // 4: ENTER
+  // 5: DELAY 50 (default)
+  // 6: TAB
+  // 7: DELAY 50 + 8: TAB (repeat 1)
+  // 9: DELAY 50 + 10: TAB (repeat 2)
+  TEST_ASSERT_EQUAL_UINT32(11, static_cast<uint32_t>(steps.size()));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(MacroOpKind::KeyCombo), static_cast<int>(steps[0].kind));
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_CTRL, steps[0].mod1);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_ALT, steps[0].mod2);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_DELETE, steps[0].key);
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(MacroOpKind::DelayMs), static_cast<int>(steps[1].kind));
+  TEST_ASSERT_EQUAL_UINT32(500, steps[1].delayMs);
+
+  // Execute via ActionDispatcher with requireConfirmTap=false and verify timing + completion.
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.requireConfirmTap = false;
+  cfg.keyDelayMs = 10;
+  ActionDispatcher dispatcher(executor, cfg, 77);
+
+  ActionRequest req{};
+  req.actionId = "run_catalog_script";
+  req.sessionId = 1;
+  std::string runId;
+  TEST_ASSERT_TRUE_MESSAGE(
+      dispatcher.submitCatalogScript(entry, ducky, req, 1000, false, runId, err), err.c_str());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Typing),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+
+  ActionEvent evt{};
+  bool completed = false;
+  for (uint32_t t = 1000; t <= 3000; t += 10) {
+    while (dispatcher.tick(t, evt)) {
+      if (evt.stage == ActionStage::HidReportsSent) {
+        completed = true;
+      }
+    }
+    if (completed) {
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(completed);
+  TEST_ASSERT_EQUAL_STRING("Hi", sink.typed.c_str());
+  // Combos: CTRL+ALT+DEL, ENTER (from STRINGLN), TAB, TAB, TAB -> 5 combos.
+  TEST_ASSERT_EQUAL_UINT32(5, static_cast<uint32_t>(sink.combos.size()));
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_CTRL, sink.combos[0].m1);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_ALT, sink.combos[0].m2);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_DELETE, sink.combos[0].key);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_RETURN, sink.combos[1].key);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_TAB, sink.combos[2].key);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_TAB, sink.combos[4].key);
+
+  // Mid-delay abort cancels immediately without typing subsequent STRING.
+  sink.typed.clear();
+  sink.combos.clear();
+  const std::string slowMacro = "DELAY 5000\nSTRING NEVER_TYPE_THIS\n";
+  TEST_ASSERT_TRUE_MESSAGE(
+      dispatcher.submitCatalogScript(entry, slowMacro, req, 4000, false, runId, err), err.c_str());
+  (void)dispatcher.tick(4000, evt);  // starts 5000ms delay
+  TEST_ASSERT_TRUE(dispatcher.abortRun(runId, "Aborted mid-delay"));
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ActionStage::Aborted),
+                        static_cast<int>(dispatcher.currentStatus().stage));
+  TEST_ASSERT_EQUAL_STRING("", sink.typed.c_str());
+}
+
+void test_send_key_combo_action_and_standalone_uac_rejection(void) {
+  RecordingHidSink sink;
+  HidExecutor executor(sink);
+  AppConfig cfg = defaultAppConfig();
+  cfg.requireConfirmTap = false;
+  cfg.keyDelayMs = 10;
+  ActionDispatcher dispatcher(executor, cfg, 88);
+
+  // 1. CTRL+ALT+DELETE executes cleanly.
+  ActionRequest req{};
+  req.actionId = "send_key_combo";
+  req.sessionId = 1;
+  req.params.push_back({"combo", "CTRL+ALT+DELETE"});
+  std::string runId;
+  std::string err;
+  TEST_ASSERT_TRUE_MESSAGE(dispatcher.submitAction(req, 100, false, runId, err), err.c_str());
+
+  ActionEvent evt{};
+  bool done = false;
+  for (uint32_t t = 100; t <= 200; t += 10) {
+    while (dispatcher.tick(t, evt)) {
+      if (evt.stage == ActionStage::HidReportsSent) {
+        done = true;
+      }
+    }
+    if (done) {
+      break;
+    }
+  }
+  TEST_ASSERT_TRUE(done);
+  TEST_ASSERT_EQUAL_UINT32(1, static_cast<uint32_t>(sink.combos.size()));
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_CTRL, sink.combos[0].m1);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_LEFT_ALT, sink.combos[0].m2);
+  TEST_ASSERT_EQUAL_UINT8(SAK_KEY_DELETE, sink.combos[0].key);
+
+  // 2. Standalone ALT+Y is rejected by safety invariant.
+  ActionRequest uacReq{};
+  uacReq.actionId = "send_key_combo";
+  uacReq.sessionId = 1;
+  uacReq.params.push_back({"combo", "ALT+Y"});
+  TEST_ASSERT_FALSE(dispatcher.submitAction(uacReq, 300, false, runId, err));
+  TEST_ASSERT_EQUAL_STRING("Standalone UAC approval is not supported", err.c_str());
+
+  // 3. Invalid key token is rejected cleanly.
+  ActionRequest badReq{};
+  badReq.actionId = "send_key_combo";
+  badReq.sessionId = 1;
+  badReq.params.push_back({"combo", "CTRL+BOGUSKEY"});
+  TEST_ASSERT_FALSE(dispatcher.submitAction(badReq, 400, false, runId, err));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -2392,5 +2534,7 @@ int main(int argc, char** argv) {
   RUN_TEST(test_auto_uac_disallowed_on_quick_type_non_admin_linux_and_mqtt_group);
   RUN_TEST(test_disable_physical_confirm_tap_bypasses_button_for_normal_actions);
   RUN_TEST(test_usb_write_requires_safe_eject_and_faults_on_remount_failure);
+  RUN_TEST(test_ducky_script_parser_and_macro_execution_with_abort);
+  RUN_TEST(test_send_key_combo_action_and_standalone_uac_rejection);
   return UNITY_END();
 }

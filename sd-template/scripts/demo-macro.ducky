@@ -1,0 +1,11 @@
+REM Safe Notepad macro demo showing pauses, text, and key presses
+REM Focus Notepad or any text editor before running
+DEFAULT_DELAY 80
+STRINGLN === LilyGO ScriptKnife Macro Demo ===
+DELAY 400
+STRINGLN Step 1: Typed with pauses
+DELAY 400
+TAB
+STRINGLN Step 2: Indented with TAB
+ENTER
+STRING Done!

@@ -1,0 +1,12 @@
+{
+  "name": "Demo HID Macro (.ducky)",
+  "description": "Safe demo macro showing REM, DEFAULT_DELAY, DELAY, STRING/STRINGLN, TAB, and ENTER in the active window.",
+  "os": "any",
+  "mode": "hid_macro",
+  "openShell": "active_window",
+  "admin": false,
+  "autoApproveUac": false,
+  "keepOpen": false,
+  "confirmButton": true,
+  "params": []
+}

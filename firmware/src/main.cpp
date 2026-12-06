@@ -48,6 +48,22 @@ static_assert(SAK_KEY_LEFT_SHIFT == KEY_LEFT_SHIFT, "SAK_KEY_LEFT_SHIFT mismatch
 static_assert(SAK_KEY_LEFT_ALT == KEY_LEFT_ALT, "SAK_KEY_LEFT_ALT mismatch");
 static_assert(SAK_KEY_LEFT_GUI == KEY_LEFT_GUI, "SAK_KEY_LEFT_GUI mismatch");
 static_assert(SAK_KEY_RETURN == KEY_RETURN, "SAK_KEY_RETURN mismatch");
+static_assert(SAK_KEY_ESC == KEY_ESC, "SAK_KEY_ESC mismatch");
+static_assert(SAK_KEY_BACKSPACE == KEY_BACKSPACE, "SAK_KEY_BACKSPACE mismatch");
+static_assert(SAK_KEY_TAB == KEY_TAB, "SAK_KEY_TAB mismatch");
+static_assert(SAK_KEY_CAPS_LOCK == KEY_CAPS_LOCK, "SAK_KEY_CAPS_LOCK mismatch");
+static_assert(SAK_KEY_F1 == KEY_F1, "SAK_KEY_F1 mismatch");
+static_assert(SAK_KEY_F12 == KEY_F12, "SAK_KEY_F12 mismatch");
+static_assert(SAK_KEY_INSERT == KEY_INSERT, "SAK_KEY_INSERT mismatch");
+static_assert(SAK_KEY_HOME == KEY_HOME, "SAK_KEY_HOME mismatch");
+static_assert(SAK_KEY_PAGE_UP == KEY_PAGE_UP, "SAK_KEY_PAGE_UP mismatch");
+static_assert(SAK_KEY_DELETE == KEY_DELETE, "SAK_KEY_DELETE mismatch");
+static_assert(SAK_KEY_END == KEY_END, "SAK_KEY_END mismatch");
+static_assert(SAK_KEY_PAGE_DOWN == KEY_PAGE_DOWN, "SAK_KEY_PAGE_DOWN mismatch");
+static_assert(SAK_KEY_RIGHT_ARROW == KEY_RIGHT_ARROW, "SAK_KEY_RIGHT_ARROW mismatch");
+static_assert(SAK_KEY_LEFT_ARROW == KEY_LEFT_ARROW, "SAK_KEY_LEFT_ARROW mismatch");
+static_assert(SAK_KEY_DOWN_ARROW == KEY_DOWN_ARROW, "SAK_KEY_DOWN_ARROW mismatch");
+static_assert(SAK_KEY_UP_ARROW == KEY_UP_ARROW, "SAK_KEY_UP_ARROW mismatch");
 
 class UsbHidKeyboardSink : public HidSink {
  public:
@@ -67,12 +83,15 @@ class UsbHidKeyboardSink : public HidSink {
 
   void sendEnter() override { keyboard_.write(KEY_RETURN); }
 
-  void sendCombo(uint8_t m1, uint8_t m2, uint8_t key) override {
+  void sendCombo(uint8_t m1, uint8_t m2, uint8_t key, uint8_t m3 = 0) override {
     if (m1 != 0U) {
       keyboard_.press(m1);
     }
     if (m2 != 0U) {
       keyboard_.press(m2);
+    }
+    if (m3 != 0U) {
+      keyboard_.press(m3);
     }
     if (key != 0U) {
       keyboard_.press(key);
@@ -735,6 +754,7 @@ std::string handleSubmitAction(uint32_t cmdId,
 
   if (actionId != "type_test_label" &&
       actionId != "quick_type" &&
+      actionId != "send_key_combo" &&
       actionId != "run_catalog_script") {
     return makeErrorResponseJson(
         cmdId, "UNSUPPORTED_ACTION", "Action not allowlisted: " + actionId);
@@ -788,7 +808,9 @@ std::string handleSubmitAction(uint32_t cmdId,
     }
 
     std::string scriptContent;
-    if (matchedEntry->mode == ExecMode::HidRaw || matchedEntry->mode == ExecMode::HidB64) {
+    if (matchedEntry->mode == ExecMode::HidRaw ||
+        matchedEntry->mode == ExecMode::HidB64 ||
+        matchedEntry->mode == ExecMode::HidMacro) {
       std::string readErrCode;
       std::string readErrMsg;
       if (!gStorageManager.readEditableFile(
@@ -802,6 +824,10 @@ std::string handleSubmitAction(uint32_t cmdId,
   } else {
     if (actionId == "quick_type" && actionReq.params.empty() && paramsObj["text"].is<const char*>()) {
       actionReq.params.emplace_back("text", paramsObj["text"].as<std::string>());
+    } else if (actionId == "send_key_combo" &&
+               actionReq.params.empty() &&
+               paramsObj["combo"].is<const char*>()) {
+      actionReq.params.emplace_back("combo", paramsObj["combo"].as<std::string>());
     }
     submitted = gDispatcher->submitAction(
         actionReq, nowMs, gStatusIo.isButtonHeld(), runId, err);

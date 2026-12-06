@@ -1541,3 +1541,50 @@ test('setMode supports USB_WRITE, surfaces SAFE_EJECT_REQUIRED before safe-eject
 
   await client.disconnect();
 });
+
+test('submitKeyCombo sends send_key_combo and .ducky files are allowed as editable paths', async () => {
+  assert.equal(isSafeEditablePath('/scripts/demo-macro.ducky'), true);
+  assert.equal(isDeletablePath('/scripts/demo-macro.ducky'), true);
+
+  const received = [];
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      received.push(msg);
+      if (msg.cmd === 'submit_action' && msg.params.actionId === 'send_key_combo') {
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              runId: '105-1',
+              actionId: 'send_key_combo',
+              stage: 'typing',
+              includesAutoUac: false,
+            },
+          },
+          { msgId: 105 },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+
+  await assert.rejects(
+    () => client.submitKeyCombo('   '),
+    (err) => err instanceof Error && err.code === 'INVALID_PARAMS',
+  );
+  assert.equal(received.length, 0);
+
+  const res = await client.submitKeyCombo('CTRL+ALT+DELETE');
+  assert.equal(res.actionId, 'send_key_combo');
+  assert.deepEqual(received[0].params, {
+    actionId: 'send_key_combo',
+    appendEnter: false,
+    allowMultiline: false,
+    params: { combo: 'CTRL+ALT+DELETE' },
+  });
+
+  await client.disconnect();
+});

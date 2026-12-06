@@ -2,6 +2,7 @@
 
 #include <cctype>
 #include <cstdint>
+#include <cstdlib>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -9,6 +10,226 @@
 #include "sak_constants.h"
 
 namespace {
+
+std::string toUpperAscii(const std::string& input) {
+  std::string out = input;
+  for (char& ch : out) {
+    ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+  }
+  return out;
+}
+
+std::string trimAscii(const std::string& input) {
+  size_t start = 0;
+  while (start < input.size() && std::isspace(static_cast<unsigned char>(input[start])) != 0) {
+    ++start;
+  }
+  size_t end = input.size();
+  while (end > start && std::isspace(static_cast<unsigned char>(input[end - 1])) != 0) {
+    --end;
+  }
+  return input.substr(start, end - start);
+}
+
+bool parseUnsignedBounded(const std::string& raw,
+                          uint32_t minVal,
+                          uint32_t maxVal,
+                          uint32_t& outVal) {
+  const std::string trimmed = trimAscii(raw);
+  if (trimmed.empty() || trimmed.size() > 10U) {
+    return false;
+  }
+  uint64_t acc = 0;
+  for (char ch : trimmed) {
+    if (ch < '0' || ch > '9') {
+      return false;
+    }
+    acc = acc * 10ULL + static_cast<uint64_t>(ch - '0');
+    if (acc > static_cast<uint64_t>(maxVal)) {
+      return false;
+    }
+  }
+  if (acc < static_cast<uint64_t>(minVal)) {
+    return false;
+  }
+  outVal = static_cast<uint32_t>(acc);
+  return true;
+}
+
+bool lookupModifierToken(const std::string& upper, uint8_t& outMod) {
+  if (upper == "CTRL" || upper == "CONTROL") {
+    outMod = SAK_KEY_LEFT_CTRL;
+    return true;
+  }
+  if (upper == "SHIFT") {
+    outMod = SAK_KEY_LEFT_SHIFT;
+    return true;
+  }
+  if (upper == "ALT" || upper == "OPTION") {
+    outMod = SAK_KEY_LEFT_ALT;
+    return true;
+  }
+  if (upper == "GUI" || upper == "WIN" || upper == "WINDOWS" ||
+      upper == "SUPER" || upper == "COMMAND" || upper == "META") {
+    outMod = SAK_KEY_LEFT_GUI;
+    return true;
+  }
+  return false;
+}
+
+bool lookupNamedKeyToken(const std::string& upper, uint8_t& outKey) {
+  if (upper == "ENTER" || upper == "RETURN") {
+    outKey = SAK_KEY_RETURN;
+    return true;
+  }
+  if (upper == "ESC" || upper == "ESCAPE") {
+    outKey = SAK_KEY_ESC;
+    return true;
+  }
+  if (upper == "TAB") {
+    outKey = SAK_KEY_TAB;
+    return true;
+  }
+  if (upper == "SPACE") {
+    outKey = static_cast<uint8_t>(' ');
+    return true;
+  }
+  if (upper == "BACKSPACE" || upper == "BKSP") {
+    outKey = SAK_KEY_BACKSPACE;
+    return true;
+  }
+  if (upper == "DELETE" || upper == "DEL") {
+    outKey = SAK_KEY_DELETE;
+    return true;
+  }
+  if (upper == "INSERT" || upper == "INS") {
+    outKey = SAK_KEY_INSERT;
+    return true;
+  }
+  if (upper == "HOME") {
+    outKey = SAK_KEY_HOME;
+    return true;
+  }
+  if (upper == "END") {
+    outKey = SAK_KEY_END;
+    return true;
+  }
+  if (upper == "PAGEUP" || upper == "PAGE_UP" || upper == "PGUP") {
+    outKey = SAK_KEY_PAGE_UP;
+    return true;
+  }
+  if (upper == "PAGEDOWN" || upper == "PAGE_DOWN" || upper == "PGDN") {
+    outKey = SAK_KEY_PAGE_DOWN;
+    return true;
+  }
+  if (upper == "UP" || upper == "UPARROW" || upper == "UP_ARROW") {
+    outKey = SAK_KEY_UP_ARROW;
+    return true;
+  }
+  if (upper == "DOWN" || upper == "DOWNARROW" || upper == "DOWN_ARROW") {
+    outKey = SAK_KEY_DOWN_ARROW;
+    return true;
+  }
+  if (upper == "LEFT" || upper == "LEFTARROW" || upper == "LEFT_ARROW") {
+    outKey = SAK_KEY_LEFT_ARROW;
+    return true;
+  }
+  if (upper == "RIGHT" || upper == "RIGHTARROW" || upper == "RIGHT_ARROW") {
+    outKey = SAK_KEY_RIGHT_ARROW;
+    return true;
+  }
+  if (upper == "CAPSLOCK" || upper == "CAPS_LOCK") {
+    outKey = SAK_KEY_CAPS_LOCK;
+    return true;
+  }
+  if (upper.size() >= 2U && upper.size() <= 3U && upper[0] == 'F') {
+    uint32_t fNum = 0;
+    if (parseUnsignedBounded(upper.substr(1), 1U, 12U, fNum)) {
+      outKey = static_cast<uint8_t>(SAK_KEY_F1 + (fNum - 1U));
+      return true;
+    }
+  }
+  return false;
+}
+
+bool tokenizeComboSpec(const std::string& spec, std::vector<std::string>& outTokens) {
+  outTokens.clear();
+  const std::string trimmed = trimAscii(spec);
+  if (trimmed.empty() || trimmed.size() > 64U) {
+    return false;
+  }
+
+  // First split on whitespace and '+' (treating standalone '+' after space as literal '+').
+  std::vector<std::string> coarse;
+  size_t i = 0;
+  while (i < trimmed.size()) {
+    while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i])) != 0) {
+      ++i;
+    }
+    if (i >= trimmed.size()) {
+      break;
+    }
+    size_t start = i;
+    while (i < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[i])) == 0) {
+      ++i;
+    }
+    const std::string word = trimmed.substr(start, i - start);
+    if (word == "+" || word == "-") {
+      coarse.push_back(word);
+      continue;
+    }
+    // Split on '+' inside compound words like CTRL+ALT+DELETE.
+    size_t pos = 0;
+    while (pos < word.size()) {
+      const size_t plus = word.find('+', pos);
+      if (plus == std::string::npos) {
+        coarse.push_back(word.substr(pos));
+        break;
+      }
+      if (plus > pos) {
+        coarse.push_back(word.substr(pos, plus - pos));
+      } else {
+        return false;
+      }
+      pos = plus + 1U;
+      if (pos >= word.size()) {
+        return false;
+      }
+    }
+  }
+
+  // Expand hyphenated modifier prefixes like CTRL-ALT, CTRL-SHIFT, ALT-SHIFT, GUI-SHIFT.
+  for (const std::string& tok : coarse) {
+    if (tok.size() > 1U && tok.find('-') != std::string::npos) {
+      std::vector<std::string> parts;
+      size_t p = 0;
+      bool validParts = true;
+      while (p < tok.size()) {
+        const size_t dash = tok.find('-', p);
+        if (dash == std::string::npos) {
+          parts.push_back(tok.substr(p));
+          break;
+        }
+        if (dash == p || dash + 1U >= tok.size()) {
+          validParts = false;
+          break;
+        }
+        parts.push_back(tok.substr(p, dash - p));
+        p = dash + 1U;
+      }
+      uint8_t dummyMod = 0;
+      if (validParts && parts.size() >= 2U && lookupModifierToken(toUpperAscii(parts[0]), dummyMod)) {
+        for (std::string& part : parts) {
+          outTokens.push_back(std::move(part));
+        }
+        continue;
+      }
+    }
+    outTokens.push_back(tok);
+  }
+
+  return !outTokens.empty();
+}
 
 std::string toLowerAscii(const std::string& input) {
   std::string out = input;
@@ -310,6 +531,288 @@ bool normalizeHidText(const std::string& raw,
   return true;
 }
 
+bool parseKeyComboSpec(const std::string& spec,
+                       HidMacroStep& outStep,
+                       std::string& outErr) {
+  outStep = HidMacroStep{};
+  outErr.clear();
+
+  std::vector<std::string> tokens;
+  if (!tokenizeComboSpec(spec, tokens)) {
+    outErr = "Empty or malformed key combo";
+    return false;
+  }
+
+  uint8_t mods[3] = {0, 0, 0};
+  size_t modCount = 0;
+  uint8_t key = 0;
+
+  for (const std::string& tok : tokens) {
+    const std::string upper = toUpperAscii(tok);
+    uint8_t modCode = 0;
+    if (lookupModifierToken(upper, modCode)) {
+      bool duplicate = false;
+      for (size_t m = 0; m < modCount; ++m) {
+        if (mods[m] == modCode) {
+          duplicate = true;
+          break;
+        }
+      }
+      if (!duplicate) {
+        if (modCount >= 3U) {
+          outErr = "Too many modifiers in key combo (max 3)";
+          return false;
+        }
+        mods[modCount++] = modCode;
+      }
+      continue;
+    }
+
+    if (key != 0U) {
+      outErr = "Key combo may contain at most one non-modifier key: " + spec;
+      return false;
+    }
+
+    uint8_t namedKey = 0;
+    if (lookupNamedKeyToken(upper, namedKey)) {
+      key = namedKey;
+      continue;
+    }
+
+    if (tok.size() == 1U) {
+      const unsigned char uch = static_cast<unsigned char>(tok[0]);
+      if (uch >= 0x21U && uch <= 0x7EU) {
+        key = static_cast<uint8_t>(std::tolower(uch));
+        continue;
+      }
+    }
+
+    outErr = "Unsupported key token in combo: " + tok;
+    return false;
+  }
+
+  if (modCount == 0U && key == 0U) {
+    outErr = "Empty key combo";
+    return false;
+  }
+
+  outStep.kind = MacroOpKind::KeyCombo;
+  outStep.mod1 = mods[0];
+  outStep.mod2 = mods[1];
+  outStep.mod3 = mods[2];
+  outStep.key = key;
+  return true;
+}
+
+bool buildKeyComboCommand(const std::string& comboSpec,
+                          BuiltCommand& out,
+                          std::string& outErr) {
+  out = BuiltCommand{};
+  outErr.clear();
+
+  HidMacroStep step{};
+  if (!parseKeyComboSpec(comboSpec, step, outErr)) {
+    return false;
+  }
+
+  // Enforce spec safety invariant: never allow standalone remote UAC approval combo.
+  if (step.mod1 == SAK_KEY_LEFT_ALT && step.mod2 == 0U && step.mod3 == 0U &&
+      step.key == static_cast<uint8_t>('y')) {
+    outErr = "Standalone UAC approval is not supported";
+    return false;
+  }
+
+  out.openShell = ShellOpenMode::ActiveWindow;
+  out.windowsTwoStageCmd = false;
+  out.requestElevationPrompt = false;
+  out.autoApproveUac = false;
+  out.isMacro = true;
+  out.macroSteps.push_back(std::move(step));
+  return true;
+}
+
+bool parseDuckyScript(const std::string& scriptContent,
+                      std::vector<HidMacroStep>& outSteps,
+                      std::string& outErr) {
+  outSteps.clear();
+  outErr.clear();
+
+  if (scriptContent.empty()) {
+    outErr = "Macro script must not be empty";
+    return false;
+  }
+  if (scriptContent.size() > MAX_DUCKY_SCRIPT_BYTES) {
+    outErr = "Macro script exceeds 12288-byte maximum";
+    return false;
+  }
+  for (char ch : scriptContent) {
+    if (ch == '\0') {
+      outErr = "Macro script must not contain NUL bytes";
+      return false;
+    }
+  }
+
+  uint32_t defaultDelayMs = 0;
+  std::vector<HidMacroStep> lastCmdSteps;
+  size_t lineNo = 0;
+  size_t pos = 0;
+
+  while (pos < scriptContent.size()) {
+    ++lineNo;
+    size_t eol = scriptContent.find('\n', pos);
+    std::string rawLine =
+        (eol == std::string::npos) ? scriptContent.substr(pos)
+                                   : scriptContent.substr(pos, eol - pos);
+    pos = (eol == std::string::npos) ? scriptContent.size() : (eol + 1U);
+    if (!rawLine.empty() && rawLine.back() == '\r') {
+      rawLine.pop_back();
+    }
+
+    const std::string trimmed = trimAscii(rawLine);
+    if (trimmed.empty()) {
+      continue;
+    }
+    if (trimmed.size() >= 2U && trimmed[0] == '/' && trimmed[1] == '/') {
+      continue;
+    }
+
+    // Split first directive keyword from remainder.
+    size_t sp = 0;
+    while (sp < trimmed.size() && std::isspace(static_cast<unsigned char>(trimmed[sp])) == 0) {
+      ++sp;
+    }
+    const std::string cmdUpper = toUpperAscii(trimmed.substr(0, sp));
+    const std::string restRaw = (sp < trimmed.size()) ? trimmed.substr(sp + 1U) : std::string();
+
+    if (cmdUpper == "REM") {
+      continue;
+    }
+
+    if (cmdUpper == "DEFAULT_DELAY" || cmdUpper == "DEFAULTDELAY") {
+      uint32_t ms = 0;
+      if (!parseUnsignedBounded(restRaw, 0U, 10000U, ms)) {
+        outErr = "Line " + std::to_string(lineNo) + ": DEFAULT_DELAY must be 0..10000 ms";
+        outSteps.clear();
+        return false;
+      }
+      defaultDelayMs = ms;
+      continue;
+    }
+
+    if (cmdUpper == "REPEAT") {
+      uint32_t count = 0;
+      if (!parseUnsignedBounded(restRaw, 1U, 50U, count)) {
+        outErr = "Line " + std::to_string(lineNo) + ": REPEAT count must be 1..50";
+        outSteps.clear();
+        return false;
+      }
+      if (lastCmdSteps.empty()) {
+        outErr = "Line " + std::to_string(lineNo) + ": REPEAT has no preceding command";
+        outSteps.clear();
+        return false;
+      }
+      for (uint32_t r = 0; r < count; ++r) {
+        if (defaultDelayMs > 0U) {
+          if (outSteps.size() >= MAX_MACRO_STEPS) {
+            outErr = "Macro exceeds maximum step limit (" + std::to_string(MAX_MACRO_STEPS) + ")";
+            outSteps.clear();
+            return false;
+          }
+          HidMacroStep dStep{};
+          dStep.kind = MacroOpKind::DelayMs;
+          dStep.delayMs = defaultDelayMs;
+          outSteps.push_back(dStep);
+        }
+        for (const HidMacroStep& s : lastCmdSteps) {
+          if (outSteps.size() >= MAX_MACRO_STEPS) {
+            outErr = "Macro exceeds maximum step limit (" + std::to_string(MAX_MACRO_STEPS) + ")";
+            outSteps.clear();
+            return false;
+          }
+          outSteps.push_back(s);
+        }
+      }
+      continue;
+    }
+
+    std::vector<HidMacroStep> cmdSteps;
+    bool isExplicitDelay = false;
+
+    if (cmdUpper == "DELAY") {
+      uint32_t ms = 0;
+      if (!parseUnsignedBounded(restRaw, 1U, 60000U, ms)) {
+        outErr = "Line " + std::to_string(lineNo) + ": DELAY must be 1..60000 ms";
+        outSteps.clear();
+        return false;
+      }
+      HidMacroStep dStep{};
+      dStep.kind = MacroOpKind::DelayMs;
+      dStep.delayMs = ms;
+      cmdSteps.push_back(dStep);
+      isExplicitDelay = true;
+    } else if (cmdUpper == "STRING" || cmdUpper == "STRINGLN") {
+      if (sp >= trimmed.size() || restRaw.empty()) {
+        outErr = "Line " + std::to_string(lineNo) + ": " + cmdUpper + " requires text";
+        outSteps.clear();
+        return false;
+      }
+      if (!isPrintableAsciiSingleLine(restRaw)) {
+        outErr = "Line " + std::to_string(lineNo) + ": " + cmdUpper +
+                 " must contain printable ASCII (0x20..0x7E) only";
+        outSteps.clear();
+        return false;
+      }
+      HidMacroStep tStep{};
+      tStep.kind = MacroOpKind::TypeString;
+      tStep.text = restRaw;
+      cmdSteps.push_back(std::move(tStep));
+      if (cmdUpper == "STRINGLN") {
+        HidMacroStep enterStep{};
+        enterStep.kind = MacroOpKind::KeyCombo;
+        enterStep.key = SAK_KEY_RETURN;
+        cmdSteps.push_back(enterStep);
+      }
+    } else {
+      HidMacroStep kStep{};
+      std::string comboErr;
+      if (!parseKeyComboSpec(trimmed, kStep, comboErr)) {
+        outErr = "Line " + std::to_string(lineNo) + ": " + comboErr;
+        outSteps.clear();
+        return false;
+      }
+      cmdSteps.push_back(kStep);
+    }
+
+    if (defaultDelayMs > 0U && !outSteps.empty() && !isExplicitDelay) {
+      if (outSteps.size() >= MAX_MACRO_STEPS) {
+        outErr = "Macro exceeds maximum step limit (" + std::to_string(MAX_MACRO_STEPS) + ")";
+        outSteps.clear();
+        return false;
+      }
+      HidMacroStep dStep{};
+      dStep.kind = MacroOpKind::DelayMs;
+      dStep.delayMs = defaultDelayMs;
+      outSteps.push_back(dStep);
+    }
+
+    for (const HidMacroStep& s : cmdSteps) {
+      if (outSteps.size() >= MAX_MACRO_STEPS) {
+        outErr = "Macro exceeds maximum step limit (" + std::to_string(MAX_MACRO_STEPS) + ")";
+        outSteps.clear();
+        return false;
+      }
+      outSteps.push_back(s);
+    }
+    lastCmdSteps = std::move(cmdSteps);
+  }
+
+  if (outSteps.empty()) {
+    outErr = "Macro script contains no executable commands";
+    return false;
+  }
+  return true;
+}
+
 bool buildQuickTypeCommand(const std::string& text,
                            bool appendEnter,
                            bool allowMultiline,
@@ -569,6 +1072,21 @@ bool buildExecutionCommand(const ScriptEntry& entry,
     out.autoApproveUac = false;
     out.payloadToType = std::move(cmd);
     out.appendEnter = appendEnter;
+    out.allowMultiline = false;
+    return true;
+  }
+
+  if (entry.mode == ExecMode::HidMacro) {
+    if (!parseDuckyScript(scriptContent, out.macroSteps, outErr)) {
+      out = BuiltCommand{};
+      return false;
+    }
+    out.openShell = ShellOpenMode::ActiveWindow;
+    out.windowsTwoStageCmd = false;
+    out.requestElevationPrompt = false;
+    out.autoApproveUac = false;
+    out.isMacro = true;
+    out.appendEnter = false;
     out.allowMultiline = false;
     return true;
   }

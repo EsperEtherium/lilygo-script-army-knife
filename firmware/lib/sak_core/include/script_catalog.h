@@ -17,6 +17,7 @@ enum class ExecMode {
   Drive,
   HidRaw,
   HidB64,
+  HidMacro,
 };
 
 enum class ShellOpenMode {

@@ -17,6 +17,22 @@ enum class TransportOrigin {
   MqttGroup,
 };
 
+enum class MacroOpKind : uint8_t {
+  TypeString,
+  KeyCombo,
+  DelayMs,
+};
+
+struct HidMacroStep {
+  MacroOpKind kind = MacroOpKind::DelayMs;
+  uint8_t mod1 = 0;
+  uint8_t mod2 = 0;
+  uint8_t mod3 = 0;
+  uint8_t key = 0;
+  uint32_t delayMs = 0;
+  std::string text;
+};
+
 struct BuiltCommand {
   ShellOpenMode openShell = ShellOpenMode::ActiveWindow;
   bool windowsTwoStageCmd = false;
@@ -25,6 +41,8 @@ struct BuiltCommand {
   std::string payloadToType;
   bool appendEnter = false;
   bool allowMultiline = false;
+  bool isMacro = false;
+  std::vector<HidMacroStep> macroSteps;
 };
 
 std::string encodeUtf16LeBase64(const std::string& utf8OrAscii);
@@ -34,6 +52,18 @@ bool normalizeHidText(const std::string& raw,
                       size_t maxBytes,
                       std::string& outNormalized,
                       std::string& outErr);
+
+bool parseKeyComboSpec(const std::string& spec,
+                       HidMacroStep& outStep,
+                       std::string& outErr);
+
+bool parseDuckyScript(const std::string& scriptContent,
+                      std::vector<HidMacroStep>& outSteps,
+                      std::string& outErr);
+
+bool buildKeyComboCommand(const std::string& comboSpec,
+                          BuiltCommand& out,
+                          std::string& outErr);
 
 bool buildQuickTypeCommand(const std::string& text,
                            bool appendEnter,

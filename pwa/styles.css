@@ -397,6 +397,22 @@ textarea.quick-type-editor {
   min-height: 112px;
 }
 
+.quick-keys-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 8px;
+}
+
+.combo-custom-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.combo-custom-row input[type="text"] {
+  flex: 1;
+}
+
 .runner-summary {
   padding: 10px 12px;
   border-radius: 8px;

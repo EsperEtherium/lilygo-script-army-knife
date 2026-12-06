@@ -35,6 +35,9 @@ void HidExecutor::resetState() {
   text_.clear();
   cursor_ = 0;
   cmdCursor_ = 0;
+  macroSteps_.clear();
+  macroIdx_ = 0;
+  macroCharIdx_ = 0;
   appendEnter_ = false;
   enterPending_ = false;
   allowMultiline_ = false;
@@ -78,6 +81,33 @@ bool HidExecutor::startBuiltCommand(const BuiltCommand& cmd,
   if (active_) {
     return false;
   }
+
+  if (cmd.isMacro) {
+    if (cmd.macroSteps.empty()) {
+      sink_.releaseAll();
+      return false;
+    }
+    resetState();
+    active_ = true;
+    phase_ = Phase::Macro;
+    macroSteps_ = cmd.macroSteps;
+    macroIdx_ = 0;
+    macroCharIdx_ = 0;
+    keyDelayMs_ = cfg.keyDelayMs;
+    nextActionMs_ = nowMs;
+    totalSteps_ = 0;
+    for (const HidMacroStep& step : macroSteps_) {
+      if (step.kind == MacroOpKind::TypeString) {
+        totalSteps_ += step.text.size();
+      } else {
+        totalSteps_ += 1U;
+      }
+    }
+    completedSteps_ = 0;
+    lastPercent_ = 0;
+    return true;
+  }
+
   if (cmd.payloadToType.empty() && !cmd.appendEnter) {
     sink_.releaseAll();
     return false;
@@ -238,6 +268,60 @@ HidExecutor::TickResult HidExecutor::tick(uint32_t nowMs) {
       }
 
       nextActionMs_ = nowMs + static_cast<uint32_t>(stepDelayMs);
+      return TickResult::Running;
+    }
+
+    case Phase::Macro: {
+      if (macroIdx_ >= macroSteps_.size()) {
+        resetState();
+        lastPercent_ = 100U;
+        sink_.releaseAll();
+        return TickResult::Completed;
+      }
+
+      const HidMacroStep& step = macroSteps_[macroIdx_];
+      uint32_t waitMs = keyDelayMs_;
+
+      if (step.kind == MacroOpKind::DelayMs) {
+        waitMs = step.delayMs;
+        ++macroIdx_;
+        ++completedSteps_;
+      } else if (step.kind == MacroOpKind::KeyCombo) {
+        sink_.sendCombo(step.mod1, step.mod2, step.key, step.mod3);
+        waitMs = keyDelayMs_;
+        ++macroIdx_;
+        ++completedSteps_;
+      } else if (step.kind == MacroOpKind::TypeString) {
+        if (macroCharIdx_ < step.text.size()) {
+          sink_.writeChar(step.text[macroCharIdx_]);
+          ++macroCharIdx_;
+          ++completedSteps_;
+          waitMs = keyDelayMs_;
+        }
+        if (macroCharIdx_ >= step.text.size()) {
+          macroCharIdx_ = 0;
+          ++macroIdx_;
+        }
+      }
+
+      lastPercent_ = (totalSteps_ == 0U)
+                         ? 100U
+                         : static_cast<uint8_t>((completedSteps_ * 100U) / totalSteps_);
+
+      if (macroIdx_ >= macroSteps_.size()) {
+        // If the final step was a pure DELAY, honor its wait before completing;
+        // otherwise complete immediately after the final keystroke/combo.
+        if (step.kind == MacroOpKind::DelayMs && waitMs > 0U) {
+          nextActionMs_ = nowMs + waitMs;
+          return TickResult::Running;
+        }
+        resetState();
+        lastPercent_ = 100U;
+        sink_.releaseAll();
+        return TickResult::Completed;
+      }
+
+      nextActionMs_ = nowMs + waitMs;
       return TickResult::Running;
     }
   }

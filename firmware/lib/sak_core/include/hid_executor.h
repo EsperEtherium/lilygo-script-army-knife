@@ -15,7 +15,7 @@ struct HidSink {
   virtual bool isReady() const { return true; }
   virtual void writeChar(char c) = 0;
   virtual void sendEnter() = 0;
-  virtual void sendCombo(uint8_t m1, uint8_t m2, uint8_t key) = 0;
+  virtual void sendCombo(uint8_t m1, uint8_t m2, uint8_t key, uint8_t m3 = 0) = 0;
   virtual void releaseAll() = 0;
 };
 
@@ -44,9 +44,9 @@ class HidExecutor {
 
   bool isActive() const { return active_; }
   bool isDeliveringShell() const {
-    return active_ && phase_ != Phase::Idle && phase_ != Phase::Typing;
+    return active_ && phase_ != Phase::Idle && phase_ != Phase::Typing && phase_ != Phase::Macro;
   }
-  bool isTyping() const { return active_ && phase_ == Phase::Typing; }
+  bool isTyping() const { return active_ && (phase_ == Phase::Typing || phase_ == Phase::Macro); }
   uint8_t percent() const { return lastPercent_; }
   TickResult tick(uint32_t nowMs);
 
@@ -61,6 +61,7 @@ class HidExecutor {
     SendTerminalShortcut,
     WaitShellReady,
     Typing,
+    Macro,
   };
 
   void resetState();
@@ -72,6 +73,9 @@ class HidExecutor {
   std::string text_;
   size_t cursor_ = 0;
   size_t cmdCursor_ = 0;
+  std::vector<HidMacroStep> macroSteps_;
+  size_t macroIdx_ = 0;
+  size_t macroCharIdx_ = 0;
 
   bool appendEnter_ = false;
   bool enterPending_ = false;
