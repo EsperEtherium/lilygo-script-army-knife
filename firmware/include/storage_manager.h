@@ -83,6 +83,9 @@ class StorageManager {
   void enterSdFault(const char* statusText);
   void loadConfigLocked();
   void scanCatalogLocked();
+  void scanCatalogDirLocked(const std::string& absDir,
+                            const std::string& relPrefix,
+                            size_t depth);
   bool prepareMsc(bool writable);
 
   static int32_t onMscRead(uint32_t lba, uint32_t offset, void* buffer, uint32_t bufsize);

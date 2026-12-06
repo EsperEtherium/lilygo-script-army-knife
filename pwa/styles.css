@@ -1045,3 +1045,73 @@ details[open] > .accordion-summary::before {
     border-radius: 14px;
   }
 }
+
+/* Nested Folder Tree in MicroSD Catalog */
+
+.catalog-search {
+  min-height: 38px !important;
+  font-family: inherit !important;
+  font-size: 0.88rem !important;
+}
+
+.folder-group {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.02);
+  padding: 8px 10px;
+  margin-bottom: 8px;
+}
+
+.folder-group .folder-group {
+  margin-top: 8px;
+  margin-bottom: 4px;
+  background: rgba(0, 0, 0, 0.25);
+  border-color: rgba(74, 74, 85, 0.7);
+}
+
+.folder-summary {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--text);
+  list-style: none;
+  user-select: none;
+}
+
+.folder-summary::-webkit-details-marker {
+  display: none;
+}
+
+.folder-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-summary-left::before {
+  content: "\25B8";
+  color: var(--info);
+  display: inline-block;
+  transition: transform 0.15s ease;
+}
+
+details[open] > .folder-summary .folder-summary-left::before {
+  transform: rotate(90deg);
+}
+
+.folder-children {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(55, 55, 63, 0.75);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}

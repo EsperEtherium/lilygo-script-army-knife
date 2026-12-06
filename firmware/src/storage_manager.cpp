@@ -24,7 +24,8 @@ constexpr const char* kScriptsDir = "/scripts";
 constexpr const char* kScriptsPrefix = "/scripts/";
 constexpr size_t kScriptsPrefixLen = 9;
 constexpr const char* kWriteProbePath = "/.ble_edit_probe.tmp";
-constexpr size_t kMaxCatalogEntries = 128;
+constexpr size_t kMaxCatalogEntries = 200;
+constexpr size_t kMaxScriptSubdirDepth = 4;
 constexpr uint16_t kExpectedSectorBytes = 512;
 constexpr uint32_t kMscDrainTimeoutMs = 2000;
 constexpr uint32_t kUsbReenumDisconnectMs = 250;
@@ -73,7 +74,7 @@ std::string joinDirPath(const char* dirPath, const std::string& name) {
   return std::string(dirPath) + "/" + name;
 }
 
-void cleanDirTempAndBackupFiles(const char* dirPath) {
+void cleanDirTempAndBackupFiles(const char* dirPath, size_t depth = 0) {
   if (dirPath == nullptr || !SD_MMC.exists(dirPath)) {
     return;
   }
@@ -87,6 +88,7 @@ void cleanDirTempAndBackupFiles(const char* dirPath) {
 
   std::vector<std::string> tmpFiles;
   std::vector<std::string> bakFiles;
+  std::vector<std::string> subDirs;
   while (true) {
     File entry = dir.openNextFile(FILE_READ);
     if (!entry) {
@@ -102,7 +104,16 @@ void cleanDirTempAndBackupFiles(const char* dirPath) {
     }
     entry.close();
 
-    if (isDir || base.empty()) {
+    if (base.empty()) {
+      continue;
+    }
+    if (isDir) {
+      if (depth < kMaxScriptSubdirDepth &&
+          std::strcmp(dirPath, "/") != 0 &&
+          base.front() != '.' &&
+          base.front() != '-') {
+        subDirs.push_back(joinDirPath(dirPath, base));
+      }
       continue;
     }
     if (endsWith(base, ".tmp")) {
@@ -134,6 +145,27 @@ void cleanDirTempAndBackupFiles(const char* dirPath) {
       }
     }
     (void)SD_MMC.remove(bakPath.c_str());
+  }
+
+  for (const std::string& sub : subDirs) {
+    cleanDirTempAndBackupFiles(sub.c_str(), depth + 1U);
+  }
+}
+
+bool ensureParentDirsExist(const std::string& fullPath) {
+  size_t pos = 1U;
+  while (true) {
+    const size_t slash = fullPath.find('/', pos);
+    if (slash == std::string::npos) {
+      return true;
+    }
+    const std::string dirPath = fullPath.substr(0, slash);
+    if (!dirPath.empty() && !SD_MMC.exists(dirPath.c_str())) {
+      if (!SD_MMC.mkdir(dirPath.c_str())) {
+        return false;
+      }
+    }
+    pos = slash + 1U;
   }
 }
 
@@ -1080,11 +1112,10 @@ bool StorageManager::writeFileAtomic(const std::string& path,
   }
 
   if (path.size() > kScriptsPrefixLen &&
-      path.compare(0, kScriptsPrefixLen, kScriptsPrefix) == 0 &&
-      !SD_MMC.exists(kScriptsDir)) {
-    if (!SD_MMC.mkdir(kScriptsDir)) {
+      path.compare(0, kScriptsPrefixLen, kScriptsPrefix) == 0) {
+    if (!ensureParentDirsExist(path)) {
       outErrCode = "IO_ERROR";
-      outErrMsg = "Failed to create /scripts directory";
+      outErrMsg = "Failed to create parent directory under /scripts";
       return false;
     }
   }
@@ -1265,13 +1296,14 @@ void StorageManager::loadConfigLocked() {
   }
 }
 
-void StorageManager::scanCatalogLocked() {
-  catalog_.clear();
-  if (!SD_MMC.exists(kScriptsDir)) {
+void StorageManager::scanCatalogDirLocked(const std::string& absDir,
+                                          const std::string& relPrefix,
+                                          size_t depth) {
+  if (catalog_.size() >= kMaxCatalogEntries || depth > kMaxScriptSubdirDepth) {
     return;
   }
 
-  File dir = SD_MMC.open(kScriptsDir, FILE_READ);
+  File dir = SD_MMC.open(absDir.c_str(), FILE_READ);
   if (!dir || !dir.isDirectory()) {
     if (dir) {
       dir.close();
@@ -1279,25 +1311,37 @@ void StorageManager::scanCatalogLocked() {
     return;
   }
 
+  std::vector<std::string> childDirs;
   while (catalog_.size() < kMaxCatalogEntries) {
     File entry = dir.openNextFile(FILE_READ);
     if (!entry) {
       break;
     }
     const bool isDir = entry.isDirectory();
-    const std::string filename = extractBasename(entry.name());
+    const std::string base = extractBasename(entry.name());
     const uint32_t sizeBytes = static_cast<uint32_t>(entry.size());
     entry.close();
 
-    if (isDir || !isSupportedScriptFile(filename)) {
+    if (base.empty()) {
       continue;
     }
 
-    ScriptEntry item = makeDefaultScriptEntry(filename, sizeBytes);
-    const size_t dot = filename.find_last_of('.');
+    if (isDir) {
+      if (depth < kMaxScriptSubdirDepth && base.front() != '.' && base.front() != '-') {
+        childDirs.push_back(base);
+      }
+      continue;
+    }
+
+    const std::string relPath = relPrefix.empty() ? base : (relPrefix + "/" + base);
+    if (!isSupportedScriptFile(relPath)) {
+      continue;
+    }
+
+    ScriptEntry item = makeDefaultScriptEntry(relPath, sizeBytes);
+    const size_t dot = base.find_last_of('.');
     if (dot != std::string::npos && dot > 0) {
-      const std::string sidecarPath =
-          std::string(kScriptsDir) + "/" + filename.substr(0, dot) + ".json";
+      const std::string sidecarPath = absDir + "/" + base.substr(0, dot) + ".json";
       std::string sidecarJson;
       if (readBoundedFile(sidecarPath.c_str(), MAX_EDITABLE_FILE_BYTES, sidecarJson)) {
         std::string err;
@@ -1308,6 +1352,25 @@ void StorageManager::scanCatalogLocked() {
     catalog_.push_back(std::move(item));
   }
   dir.close();
+
+  std::sort(childDirs.begin(), childDirs.end());
+  for (const std::string& subName : childDirs) {
+    if (catalog_.size() >= kMaxCatalogEntries) {
+      break;
+    }
+    const std::string childAbs = absDir + "/" + subName;
+    const std::string childRel = relPrefix.empty() ? subName : (relPrefix + "/" + subName);
+    scanCatalogDirLocked(childAbs, childRel, depth + 1U);
+  }
+}
+
+void StorageManager::scanCatalogLocked() {
+  catalog_.clear();
+  if (!SD_MMC.exists(kScriptsDir)) {
+    return;
+  }
+
+  scanCatalogDirLocked(kScriptsDir, "", 0U);
 
   std::sort(catalog_.begin(), catalog_.end(),
             [](const ScriptEntry& a, const ScriptEntry& b) {

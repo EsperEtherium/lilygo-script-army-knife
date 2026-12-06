@@ -971,7 +971,12 @@ void test_script_catalog_defaults_and_path_traversal(void) {
   TEST_ASSERT_FALSE(isSafeEditablePath("../config.json"));
   TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/../../x.ps1"));
   TEST_ASSERT_FALSE(isSafeEditablePath("\\scripts\\x.ps1"));
-  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/sub/x.ps1"));
+  TEST_ASSERT_TRUE(isSafeEditablePath("/scripts/sub/x.ps1"));
+  TEST_ASSERT_TRUE(isSafeEditablePath("/scripts/windows/network/diag/x.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/a/b/c/d/e/too-deep.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/sub/../x.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/sub/.hidden.ps1"));
+  TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/sub//double.ps1"));
   TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/a\\b.ps1"));
   TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/.hidden.ps1"));
   TEST_ASSERT_FALSE(isSafeEditablePath("/scripts/-flag.ps1"));
@@ -2490,6 +2495,30 @@ void test_send_key_combo_action_and_standalone_uac_rejection(void) {
   TEST_ASSERT_FALSE(dispatcher.submitAction(badReq, 400, false, runId, err));
 }
 
+void test_nested_subfolder_scripts_and_windows_backslash_join(void) {
+  TEST_ASSERT_TRUE(isSupportedScriptFile("windows/network/win-net-diag.ps1"));
+  TEST_ASSERT_TRUE(isSupportedScriptFile("macos/general/demo-macro.ducky"));
+  TEST_ASSERT_FALSE(isSupportedScriptFile("a/b/c/d/e/too-deep.ps1"));
+  TEST_ASSERT_FALSE(isSupportedScriptFile("windows/../evil.ps1"));
+  TEST_ASSERT_FALSE(isSupportedScriptFile("windows/.hidden/a.ps1"));
+
+  const ScriptEntry nestedPs1 = makeDefaultScriptEntry("windows/network/win-net-diag.ps1", 512);
+  TEST_ASSERT_EQUAL_STRING("win-net-diag", nestedPs1.name.c_str());
+  TEST_ASSERT_EQUAL_STRING("windows/network/win-net-diag.ps1", nestedPs1.filename.c_str());
+  TEST_ASSERT_EQUAL_INT(static_cast<int>(ExecMode::Drive), static_cast<int>(nestedPs1.mode));
+
+  const ScriptEntry nestedBat = makeDefaultScriptEntry("windows/tools/check.bat", 128);
+  BuiltCommand built{};
+  std::string err;
+  AppConfig cfg = defaultAppConfig();
+  TEST_ASSERT_TRUE_MESSAGE(
+      buildExecutionCommand(nestedBat, cfg, {}, "", true, false,
+                            TransportOrigin::BleSingleSession, built, err),
+      err.c_str());
+  TEST_ASSERT_NOT_EQUAL(std::string::npos,
+                        built.payloadToType.find("scripts\\windows\\tools\\check.bat"));
+}
+
 int main(int argc, char** argv) {
   (void)argc;
   (void)argv;
@@ -2536,5 +2565,6 @@ int main(int argc, char** argv) {
   RUN_TEST(test_usb_write_requires_safe_eject_and_faults_on_remount_failure);
   RUN_TEST(test_ducky_script_parser_and_macro_execution_with_abort);
   RUN_TEST(test_send_key_combo_action_and_standalone_uac_rejection);
+  RUN_TEST(test_nested_subfolder_scripts_and_windows_backslash_join);
   return UNITY_END();
 }

@@ -726,7 +726,11 @@ test('Base64 and path validation helpers match firmware rules strictly', () => {
   assert.equal(isSafeScriptFilename('-flag.ps1'), false);
   assert.equal(isSafeScriptFilename('trailing.'), false);
   assert.equal(isSafeScriptFilename('foo..bar.ps1'), false);
-  assert.equal(isSafeScriptFilename('sub/file.ps1'), false);
+  assert.equal(isSafeScriptFilename('sub/file.ps1'), true);
+  assert.equal(isSafeScriptFilename('windows/network/diag/file.ps1'), true);
+  assert.equal(isSafeScriptFilename('a/b/c/d/e/too-deep.ps1'), false);
+  assert.equal(isSafeScriptFilename('sub/../file.ps1'), false);
+  assert.equal(isSafeScriptFilename('sub/.hidden.ps1'), false);
   assert.equal(isSafeScriptFilename('space name.ps1'), false);
 
   assert.equal(isSafeEditablePath('/config.json'), true);
@@ -1585,6 +1589,53 @@ test('submitKeyCombo sends send_key_combo and .ducky files are allowed as editab
     allowMultiline: false,
     params: { combo: 'CTRL+ALT+DELETE' },
   });
+
+  await client.disconnect();
+});
+
+test('listScripts auto-paginates across multiple pages for nested catalogs', async () => {
+  const all = [
+    { filename: 'windows/net/diag.ps1', name: 'diag' },
+    { filename: 'linux/net/check.sh', name: 'check' },
+    { filename: 'macos/demo.ducky', name: 'demo' },
+  ];
+  const pagesRequested = [];
+  const env = new MockBleEnvironment({
+    peripheralHandler: async ({ msg }) => {
+      if (msg.cmd === 'list_scripts') {
+        const offset = msg.params.offset ?? 0;
+        const limit = msg.params.limit ?? 2;
+        pagesRequested.push({ offset, limit });
+        const slice = all.slice(offset, offset + limit);
+        await env.sendPeripheralJson(
+          {
+            id: msg.id,
+            ok: true,
+            data: {
+              scripts: slice,
+              total: all.length,
+              offset,
+              hasMore: offset + slice.length < all.length,
+            },
+          },
+          { msgId: 110 + pagesRequested.length },
+        );
+      }
+    },
+  });
+
+  const client = new ScriptKnifeBleClient({ bluetooth: env.createBluetooth() });
+  await client.connect();
+
+  const res = await client.listScripts(2);
+  assert.equal(res.total, 3);
+  assert.equal(res.scripts.length, 3);
+  assert.equal(res.scripts[0].filename, 'windows/net/diag.ps1');
+  assert.equal(res.scripts[2].filename, 'macos/demo.ducky');
+  assert.deepEqual(pagesRequested, [
+    { offset: 0, limit: 2 },
+    { offset: 2, limit: 2 },
+  ]);
 
   await client.disconnect();
 });

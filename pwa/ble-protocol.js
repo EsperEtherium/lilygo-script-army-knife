@@ -31,7 +31,8 @@ export const FRAME_ERROR_CODES = Object.freeze({
 });
 
 const ALLOWED_FLAG_MASK = BLE_FRAME_FLAG_START | BLE_FRAME_FLAG_END;
-const MAX_SCRIPT_FILENAME_BYTES = 128;
+const MAX_SCRIPT_FILENAME_BYTES = 192;
+const MAX_SCRIPT_PATH_SEGMENTS = 5;
 const SCRIPTS_PREFIX = '/scripts/';
 const EDITABLE_EXTENSIONS = new Set(['.ps1', '.bat', '.cmd', '.sh', '.txt', '.ducky', '.json']);
 const PROTECTED_PATHS = new Set(['/config.json', '/.scriptknife-media.json']);
@@ -231,25 +232,44 @@ export function base64ToUtf8(b64) {
   }
 }
 
-export function isSafeScriptFilename(name) {
-  if (typeof name !== 'string' || name.length === 0 || name.length > MAX_SCRIPT_FILENAME_BYTES) {
+function isSafePathSegment(seg) {
+  if (typeof seg !== 'string' || seg.length === 0 || seg.length > 64) {
     return false;
   }
-  const first = name[0];
-  const last = name[name.length - 1];
+  const first = seg[0];
+  const last = seg[seg.length - 1];
   if (first === '.' || first === '-' || last === '.') {
     return false;
   }
-  if (name.includes('..')) {
+  if (seg.includes('..')) {
     return false;
   }
-  for (let i = 0; i < name.length; i += 1) {
-    const c = name.charCodeAt(i);
+  for (let i = 0; i < seg.length; i += 1) {
+    const c = seg.charCodeAt(i);
     const isUpper = c >= 0x41 && c <= 0x5a;
     const isLower = c >= 0x61 && c <= 0x7a;
     const isDigit = c >= 0x30 && c <= 0x39;
     const isAllowedPunct = c === 0x2e || c === 0x5f || c === 0x2d; // . _ -
     if (!isUpper && !isLower && !isDigit && !isAllowedPunct) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function isSafeScriptFilename(name) {
+  if (typeof name !== 'string' || name.length === 0 || name.length > MAX_SCRIPT_FILENAME_BYTES) {
+    return false;
+  }
+  if (name.startsWith('/') || name.endsWith('/') || name.includes('\\') || name.includes('..')) {
+    return false;
+  }
+  const segments = name.split('/');
+  if (segments.length === 0 || segments.length > MAX_SCRIPT_PATH_SEGMENTS) {
+    return false;
+  }
+  for (const seg of segments) {
+    if (!isSafePathSegment(seg)) {
       return false;
     }
   }
@@ -270,8 +290,10 @@ export function isSafeEditablePath(path) {
   if (!isSafeScriptFilename(name)) {
     return false;
   }
+  const slash = name.lastIndexOf('/');
+  const baseStart = slash >= 0 ? slash + 1 : 0;
   const dot = name.lastIndexOf('.');
-  if (dot <= 0 || dot + 1 >= name.length) {
+  if (dot <= baseStart || dot + 1 >= name.length) {
     return false;
   }
   const ext = name.slice(dot).toLowerCase();
@@ -1024,8 +1046,21 @@ export class ScriptKnifeBleClient {
     return this.sendCommand('get_status', {});
   }
 
-  listScripts() {
-    return this.sendCommand('list_scripts', {});
+  async listScripts(pageLimit = 30) {
+    const allScripts = [];
+    let offset = 0;
+    let total = 0;
+    for (let guard = 0; guard < 32; guard += 1) {
+      const res = await this.sendCommand('list_scripts', { offset, limit: pageLimit });
+      const page = Array.isArray(res?.scripts) ? res.scripts : [];
+      allScripts.push(...page);
+      total = typeof res?.total === 'number' ? res.total : allScripts.length;
+      if (!res?.hasMore || page.length === 0) {
+        break;
+      }
+      offset += page.length;
+    }
+    return { scripts: allScripts, total };
   }
 
   getConfig() {

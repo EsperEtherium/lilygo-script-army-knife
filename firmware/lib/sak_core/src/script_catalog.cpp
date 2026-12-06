@@ -8,7 +8,8 @@
 
 namespace {
 
-constexpr size_t kMaxScriptFilenameBytes = 128;
+constexpr size_t kMaxScriptFilenameBytes = 192;
+constexpr size_t kMaxScriptPathSegments = 5;  // Up to 4 subfolders + filename
 constexpr const char* kScriptsPrefix = "/scripts/";
 constexpr size_t kScriptsPrefixLen = 9;
 
@@ -33,8 +34,10 @@ std::string trimAscii(const std::string& input) {
 }
 
 std::string extractLowerExtension(const std::string& filename) {
+  const size_t slash = filename.find_last_of('/');
+  const size_t baseStart = (slash == std::string::npos) ? 0U : (slash + 1U);
   const size_t dot = filename.find_last_of('.');
-  if (dot == std::string::npos || dot == 0 || dot + 1 >= filename.size()) {
+  if (dot == std::string::npos || dot <= baseStart || dot + 1 >= filename.size()) {
     return "";
   }
   return toLowerAscii(filename.substr(dot));
@@ -43,6 +46,24 @@ std::string extractLowerExtension(const std::string& filename) {
 bool isSafeFilenameChar(char ch) {
   const unsigned char uch = static_cast<unsigned char>(ch);
   return std::isalnum(uch) != 0 || ch == '.' || ch == '_' || ch == '-';
+}
+
+bool isSafePathSegment(const std::string& seg) {
+  if (seg.empty() || seg.size() > 64U) {
+    return false;
+  }
+  if (seg.front() == '.' || seg.front() == '-' || seg.back() == '.') {
+    return false;
+  }
+  if (seg.find("..") != std::string::npos) {
+    return false;
+  }
+  for (char ch : seg) {
+    if (!isSafeFilenameChar(ch)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 bool isSafeParamName(const std::string& name) {
@@ -228,18 +249,33 @@ bool isSafeScriptFilename(const std::string& filename) {
   if (filename.empty() || filename.size() > kMaxScriptFilenameBytes) {
     return false;
   }
-  if (filename.front() == '.' || filename.front() == '-' || filename.back() == '.') {
+  if (filename.front() == '/' || filename.back() == '/') {
     return false;
   }
-  if (filename.find("..") != std::string::npos) {
+  if (filename.find('\\') != std::string::npos || filename.find("..") != std::string::npos) {
     return false;
   }
-  for (char ch : filename) {
-    if (!isSafeFilenameChar(ch)) {
+
+  size_t segmentCount = 0;
+  size_t pos = 0;
+  while (pos < filename.size()) {
+    const size_t slash = filename.find('/', pos);
+    const std::string seg =
+        (slash == std::string::npos) ? filename.substr(pos)
+                                     : filename.substr(pos, slash - pos);
+    if (!isSafePathSegment(seg)) {
       return false;
     }
+    ++segmentCount;
+    if (segmentCount > kMaxScriptPathSegments) {
+      return false;
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    pos = slash + 1U;
   }
-  return true;
+  return segmentCount > 0U;
 }
 
 bool isSupportedScriptFile(const std::string& filename) {
@@ -272,8 +308,10 @@ bool isSafeEditablePath(const std::string& path) {
 ScriptEntry makeDefaultScriptEntry(const std::string& filename, uint32_t sizeBytes) {
   ScriptEntry entry{};
   entry.filename = filename;
-  const size_t dot = filename.find_last_of('.');
-  entry.name = (dot != std::string::npos && dot > 0) ? filename.substr(0, dot) : filename;
+  const size_t slash = filename.find_last_of('/');
+  const std::string base = (slash != std::string::npos) ? filename.substr(slash + 1U) : filename;
+  const size_t dot = base.find_last_of('.');
+  entry.name = (dot != std::string::npos && dot > 0) ? base.substr(0, dot) : base;
   entry.description.clear();
   entry.admin = false;
   entry.autoApproveUac = false;

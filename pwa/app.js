@@ -136,6 +136,7 @@ const els = {
   catalogEmpty: document.getElementById('catalog-empty'),
   catalogCount: document.getElementById('catalog-count'),
   catalogFilterBar: document.getElementById('catalog-filter-bar'),
+  catalogSearchInput: document.getElementById('catalog-search-input'),
 
   tabButtons: Array.from(document.querySelectorAll('.tab-btn')),
   tabPanels: {
@@ -192,6 +193,8 @@ const state = {
   usbWriteErrorText: '',
   activeTab: 'scripts',
   catalogFilter: 'all',
+  catalogSearch: '',
+  openFolders: new Set(),
   unreadAlerts: 0,
   logs: [],
 };
@@ -321,10 +324,13 @@ function deriveSidecarPath(path) {
   if (typeof path !== 'string' || !path.startsWith('/scripts/')) {
     return '/scripts/sample-readme.json';
   }
-  const name = path.slice('/scripts/'.length);
-  const dot = name.lastIndexOf('.');
-  const stem = dot > 0 ? name.slice(0, dot) : name;
-  return `/scripts/${stem || 'new-script'}.json`;
+  const rel = path.slice('/scripts/'.length);
+  const slash = rel.lastIndexOf('/');
+  const dirPart = slash >= 0 ? rel.slice(0, slash + 1) : '';
+  const baseName = slash >= 0 ? rel.slice(slash + 1) : rel;
+  const dot = baseName.lastIndexOf('.');
+  const stem = dot > 0 ? baseName.slice(0, dot) : baseName;
+  return `/scripts/${dirPart}${stem || 'new-script'}.json`;
 }
 
 function renderLogs() {
@@ -850,25 +856,201 @@ function updateQuickTypeUi() {
 
 function matchesCatalogFilter(item) {
   const f = state.catalogFilter;
-  if (f === 'all') {
+  let filterOk = true;
+  if (f === 'windows' || f === 'linux') {
+    filterOk = item.os === f;
+  } else if (f === 'hid_macro' || f === 'hid_raw') {
+    filterOk = item.mode === f;
+  }
+  if (!filterOk) {
+    return false;
+  }
+  const q = state.catalogSearch.trim().toLowerCase();
+  if (!q) {
     return true;
   }
-  if (f === 'windows' || f === 'linux') {
-    return item.os === f;
+  const hay = `${item.filename || ''} ${item.name || ''} ${item.description || ''}`.toLowerCase();
+  return hay.includes(q);
+}
+
+function buildCatalogTree(scripts) {
+  const root = { files: [], dirs: new Map() };
+  for (const item of scripts) {
+    const rel = String(item.filename || '');
+    const parts = rel.split('/');
+    let cur = root;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      const seg = parts[i];
+      if (!cur.dirs.has(seg)) {
+        cur.dirs.set(seg, { files: [], dirs: new Map() });
+      }
+      cur = cur.dirs.get(seg);
+    }
+    cur.files.push(item);
   }
-  if (f === 'hid_macro' || f === 'hid_raw') {
-    return item.mode === f;
+  return root;
+}
+
+function countTreeScripts(node) {
+  let count = node.files.length;
+  for (const child of node.dirs.values()) {
+    count += countTreeScripts(child);
   }
-  return true;
+  return count;
+}
+
+function createCatalogItemElement(item, activePath, canRunCatalog) {
+  const scriptPath = `/scripts/${item.filename}`;
+  const li = document.createElement('li');
+  li.className = 'catalog-item';
+  if (activePath === scriptPath || state.runnerFilename === item.filename) {
+    li.classList.add('is-selected');
+  }
+
+  const header = document.createElement('div');
+  header.className = 'catalog-item-header';
+
+  const title = document.createElement('strong');
+  title.textContent = item.name || item.filename;
+
+  const tags = document.createElement('div');
+  tags.className = 'catalog-tags';
+
+  const osTag = document.createElement('span');
+  osTag.className = 'chip';
+  osTag.textContent = formatOsLabel(item.os);
+
+  const modeTag = document.createElement('span');
+  modeTag.className = 'chip';
+  modeTag.textContent = item.mode || 'hid_raw';
+
+  tags.append(osTag, modeTag);
+
+  if (item.admin) {
+    const adminTag = document.createElement('span');
+    adminTag.className = 'badge badge-warn';
+    adminTag.textContent = 'Admin';
+    tags.appendChild(adminTag);
+  }
+
+  if (item.autoApproveUac) {
+    const autoUacTag = document.createElement('span');
+    autoUacTag.className = 'badge badge-danger';
+    autoUacTag.textContent = 'Auto-UAC';
+    tags.appendChild(autoUacTag);
+  }
+
+  header.append(title, tags);
+
+  const fileLine = document.createElement('div');
+  fileLine.className = 'catalog-file';
+  fileLine.textContent = `${scriptPath} • ${item.sizeBytes ?? 0} B`;
+
+  const desc = document.createElement('p');
+  desc.className = 'catalog-desc';
+  desc.textContent = item.description || 'No description.';
+
+  const actions = document.createElement('div');
+  actions.className = 'catalog-item-actions';
+
+  const runBtn = document.createElement('button');
+  runBtn.type = 'button';
+  runBtn.className = 'btn btn-small btn-primary';
+  runBtn.textContent = state.runnerFilename === item.filename ? 'Selected to Run' : 'Run';
+  runBtn.disabled = !canRunCatalog;
+  runBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    selectScriptForRunner(item);
+  });
+
+  const openBtn = document.createElement('button');
+  openBtn.type = 'button';
+  openBtn.className = 'btn btn-small btn-secondary';
+  openBtn.textContent = isBleEditMode() ? 'Edit Script' : 'Open / Edit';
+  openBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
+  openBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setActiveTab('files');
+    loadFileIntoEditor(scriptPath);
+  });
+
+  const sidecarPath = deriveSidecarPath(scriptPath);
+  const sidecarBtn = document.createElement('button');
+  sidecarBtn.type = 'button';
+  sidecarBtn.className = 'btn btn-small btn-secondary';
+  sidecarBtn.textContent = 'Sidecar .json';
+  sidecarBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
+  sidecarBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    setActiveTab('files');
+    loadSidecarIntoEditor(sidecarPath, item.name || item.filename);
+  });
+
+  actions.append(runBtn, openBtn, sidecarBtn);
+  li.append(header, fileLine, desc, actions);
+  li.addEventListener('click', () => {
+    if (canRunCatalog) {
+      selectScriptForRunner(item);
+    } else if (!isAnyEditOperationBusy() && !isUsbWriteMode() && isSdHealthy()) {
+      setActiveTab('files');
+      loadFileIntoEditor(scriptPath);
+    }
+  });
+  return li;
+}
+
+function renderCatalogTreeNode(node, container, prefix, activePath, canRunCatalog, forceOpen) {
+  const dirNames = Array.from(node.dirs.keys()).sort((a, b) => a.localeCompare(b));
+  for (const dirName of dirNames) {
+    const childNode = node.dirs.get(dirName);
+    const folderPath = prefix ? `${prefix}/${dirName}` : dirName;
+
+    const liWrap = document.createElement('li');
+    const details = document.createElement('details');
+    details.className = 'folder-group';
+    details.open = forceOpen || state.openFolders.has(folderPath);
+    details.addEventListener('toggle', () => {
+      if (details.open) {
+        state.openFolders.add(folderPath);
+      } else {
+        state.openFolders.delete(folderPath);
+      }
+    });
+
+    const summary = document.createElement('summary');
+    summary.className = 'folder-summary';
+
+    const left = document.createElement('span');
+    left.className = 'folder-summary-left';
+    left.textContent = dirName;
+
+    const countChip = document.createElement('span');
+    countChip.className = 'chip';
+    countChip.textContent = String(countTreeScripts(childNode));
+
+    summary.append(left, countChip);
+
+    const childrenList = document.createElement('ul');
+    childrenList.className = 'catalog-list folder-children';
+    renderCatalogTreeNode(childNode, childrenList, folderPath, activePath, canRunCatalog, forceOpen);
+
+    details.append(summary, childrenList);
+    liWrap.appendChild(details);
+    container.appendChild(liWrap);
+  }
+
+  for (const item of node.files) {
+    container.appendChild(createCatalogItemElement(item, activePath, canRunCatalog));
+  }
 }
 
 function renderCatalog() {
   els.catalogList.textContent = '';
   const filteredScripts = state.scripts.filter(matchesCatalogFilter);
-  els.catalogCount.textContent =
-    state.catalogFilter === 'all'
-      ? String(state.scripts.length)
-      : `${filteredScripts.length}/${state.scripts.length}`;
+  const isFiltered = state.catalogFilter !== 'all' || state.catalogSearch.trim().length > 0;
+  els.catalogCount.textContent = isFiltered
+    ? `${filteredScripts.length}/${state.scripts.length}`
+    : String(state.scripts.length);
 
   if (els.catalogFilterBar) {
     for (const chip of els.catalogFilterBar.querySelectorAll('.filter-chip')) {
@@ -893,7 +1075,7 @@ function renderCatalog() {
 
   if (filteredScripts.length === 0) {
     els.catalogEmpty.hidden = false;
-    els.catalogEmpty.textContent = 'No scripts match this filter. Tap "All" to view every script.';
+    els.catalogEmpty.textContent = 'No scripts match this filter/search. Clear search or tap "All".';
     return;
   }
 
@@ -907,107 +1089,9 @@ function renderCatalog() {
     !state.submitting &&
     !state.modeChanging;
 
-  for (const item of filteredScripts) {
-    const scriptPath = `/scripts/${item.filename}`;
-    const li = document.createElement('li');
-    li.className = 'catalog-item';
-    if (activePath === scriptPath || state.runnerFilename === item.filename) {
-      li.classList.add('is-selected');
-    }
-
-    const header = document.createElement('div');
-    header.className = 'catalog-item-header';
-
-    const title = document.createElement('strong');
-    title.textContent = item.name || item.filename;
-
-    const tags = document.createElement('div');
-    tags.className = 'catalog-tags';
-
-    const osTag = document.createElement('span');
-    osTag.className = 'chip';
-    osTag.textContent = formatOsLabel(item.os);
-
-    const modeTag = document.createElement('span');
-    modeTag.className = 'chip';
-    modeTag.textContent = item.mode || 'hid_raw';
-
-    tags.append(osTag, modeTag);
-
-    if (item.admin) {
-      const adminTag = document.createElement('span');
-      adminTag.className = 'badge badge-warn';
-      adminTag.textContent = 'Admin';
-      tags.appendChild(adminTag);
-    }
-
-    if (item.autoApproveUac) {
-      const autoUacTag = document.createElement('span');
-      autoUacTag.className = 'badge badge-danger';
-      autoUacTag.textContent = 'Auto-UAC';
-      tags.appendChild(autoUacTag);
-    }
-
-    header.append(title, tags);
-
-    const fileLine = document.createElement('div');
-    fileLine.className = 'catalog-file';
-    fileLine.textContent = `${scriptPath} • ${item.sizeBytes ?? 0} B • ${
-      isBleEditMode() ? 'Click to edit' : 'Click to preview'
-    }`;
-
-    const desc = document.createElement('p');
-    desc.className = 'catalog-desc';
-    desc.textContent = item.description || 'No description.';
-
-    const actions = document.createElement('div');
-    actions.className = 'catalog-item-actions';
-
-    const runBtn = document.createElement('button');
-    runBtn.type = 'button';
-    runBtn.className = 'btn btn-small btn-primary';
-    runBtn.textContent = state.runnerFilename === item.filename ? 'Selected to Run' : 'Run';
-    runBtn.disabled = !canRunCatalog;
-    runBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      selectScriptForRunner(item);
-    });
-
-    const openBtn = document.createElement('button');
-    openBtn.type = 'button';
-    openBtn.className = 'btn btn-small btn-secondary';
-    openBtn.textContent = isBleEditMode() ? 'Edit Script' : 'Open / Edit';
-    openBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
-    openBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      setActiveTab('files');
-      loadFileIntoEditor(scriptPath);
-    });
-
-    const sidecarPath = deriveSidecarPath(scriptPath);
-    const sidecarBtn = document.createElement('button');
-    sidecarBtn.type = 'button';
-    sidecarBtn.className = 'btn btn-small btn-secondary';
-    sidecarBtn.textContent = 'Sidecar .json';
-    sidecarBtn.disabled = isAnyEditOperationBusy() || isUsbWriteMode() || !isSdHealthy();
-    sidecarBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      setActiveTab('files');
-      loadSidecarIntoEditor(sidecarPath, item.name || item.filename);
-    });
-
-    actions.append(runBtn, openBtn, sidecarBtn);
-    li.append(header, fileLine, desc, actions);
-    li.addEventListener('click', () => {
-      if (canRunCatalog) {
-        selectScriptForRunner(item);
-      } else if (!isAnyEditOperationBusy() && !isUsbWriteMode() && isSdHealthy()) {
-        setActiveTab('files');
-        loadFileIntoEditor(scriptPath);
-      }
-    });
-    els.catalogList.appendChild(li);
-  }
+  const tree = buildCatalogTree(filteredScripts);
+  const forceOpen = state.catalogSearch.trim().length > 0;
+  renderCatalogTreeNode(tree, els.catalogList, '', activePath, canRunCatalog, forceOpen);
 }
 
 function renderDeviceInfo() {
@@ -2477,6 +2561,13 @@ if (els.catalogFilterBar) {
       return;
     }
     state.catalogFilter = chip.dataset.filter || 'all';
+    renderCatalog();
+  });
+}
+
+if (els.catalogSearchInput) {
+  els.catalogSearchInput.addEventListener('input', () => {
+    state.catalogSearch = els.catalogSearchInput.value;
     renderCatalog();
   });
 }

@@ -239,9 +239,21 @@ std::string toLowerAscii(const std::string& input) {
   return out;
 }
 
+std::string toWindowsBackslashes(const std::string& relPath) {
+  std::string out = relPath;
+  for (char& ch : out) {
+    if (ch == '/') {
+      ch = '\\';
+    }
+  }
+  return out;
+}
+
 std::string extractLowerExtension(const std::string& filename) {
+  const size_t slash = filename.find_last_of('/');
+  const size_t baseStart = (slash == std::string::npos) ? 0U : (slash + 1U);
   const size_t dot = filename.find_last_of('.');
-  if (dot == std::string::npos || dot == 0 || dot + 1 >= filename.size()) {
+  if (dot == std::string::npos || dot <= baseStart || dot + 1 >= filename.size()) {
     return "";
   }
   return toLowerAscii(filename.substr(dot));
@@ -930,9 +942,10 @@ bool buildExecutionCommand(const ScriptEntry& entry,
     }
 
     if (ext == ".ps1") {
+      const std::string winRelPath = toWindowsBackslashes(entry.filename);
       std::string psScript = "Clear-Host; " + buildPsDriveLocatorPrefix(cfg.volumeLabel);
       psScript += "& (Join-Path $m[0].RootDirectory.FullName 'scripts\\";
-      psScript += entry.filename;
+      psScript += winRelPath;
       psScript += "')";
 
       for (const auto& kv : resolvedParams) {
@@ -996,14 +1009,15 @@ bool buildExecutionCommand(const ScriptEntry& entry,
       psLocator += "Write-Output $m[0].RootDirectory.FullName";
       const std::string locatorB64 = encodeUtf16LeBase64(psLocator);
 
+      const std::string winRelPath = toWindowsBackslashes(entry.filename);
       std::string cmd = "cls & ";
       cmd += envPrefix;
       cmd += "for /f \"usebackq delims=\" %D in (`powershell -NoLogo -NoProfile -EncodedCommand \"";
       cmd += locatorB64;
       cmd += "\"`) do @if exist \"%Dscripts\\";
-      cmd += entry.filename;
+      cmd += winRelPath;
       cmd += "\" call \"%Dscripts\\";
-      cmd += entry.filename;
+      cmd += winRelPath;
       cmd += "\"";
 
       out.openShell = entry.openShell;

@@ -243,21 +243,59 @@ std::string handleGetStatus(uint32_t cmdId) {
   return out;
 }
 
-std::string handleListScripts(uint32_t cmdId) {
-  const std::string catalogJson = serializeCatalogJson(gStorageManager.catalog());
-  JsonDocument doc;
-  doc["id"] = cmdId;
-  doc["ok"] = true;
-  JsonObject data = doc["data"].to<JsonObject>();
-  data["scripts"] = serialized(catalogJson);
+std::string handleListScripts(uint32_t cmdId, JsonObjectConst reqObj) {
+  const JsonObjectConst paramsObj = extractCommandParams(reqObj);
+  const std::vector<ScriptEntry>& all = gStorageManager.catalog();
+  const size_t total = all.size();
 
-  std::string out;
-  serializeJson(doc, out);
-  if (out.size() > MAX_WIRE_MESSAGE_BYTES_M2) {
-    return makeErrorResponseJson(
-        cmdId, "RESPONSE_TOO_LARGE", "Script catalog exceeds wire limit");
+  size_t offset = 0;
+  if (!paramsObj["offset"].isNull() && paramsObj["offset"].is<uint32_t>()) {
+    offset = static_cast<size_t>(paramsObj["offset"].as<uint32_t>());
   }
-  return out;
+  if (offset > total) {
+    offset = total;
+  }
+
+  size_t limit = 30U;
+  if (!paramsObj["limit"].isNull() && paramsObj["limit"].is<uint32_t>()) {
+    const size_t reqLimit = static_cast<size_t>(paramsObj["limit"].as<uint32_t>());
+    if (reqLimit >= 1U && reqLimit <= 60U) {
+      limit = reqLimit;
+    }
+  }
+
+  size_t count = std::min(limit, total - offset);
+  std::string out;
+
+  // Shrink page dynamically if entries have large sidecars so we never exceed
+  // MAX_WIRE_MESSAGE_BYTES_M2 even on deep/large catalogs.
+  while (true) {
+    std::vector<ScriptEntry> page;
+    page.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      page.push_back(all[offset + i]);
+    }
+    const std::string catalogJson = serializeCatalogJson(page);
+    JsonDocument doc;
+    doc["id"] = cmdId;
+    doc["ok"] = true;
+    JsonObject data = doc["data"].to<JsonObject>();
+    data["scripts"] = serialized(catalogJson);
+    data["total"] = total;
+    data["offset"] = offset;
+    data["hasMore"] = (offset + count) < total;
+
+    out.clear();
+    serializeJson(doc, out);
+    if (out.size() <= MAX_WIRE_MESSAGE_BYTES_M2) {
+      return out;
+    }
+    if (count <= 1U) {
+      return makeErrorResponseJson(
+          cmdId, "RESPONSE_TOO_LARGE", "Single script entry exceeds wire limit");
+    }
+    count /= 2U;
+  }
 }
 
 std::string handleGetConfig(uint32_t cmdId) {
@@ -932,7 +970,7 @@ void handleBleCommand(uint32_t sessionId, const std::string& rawJson) {
   if (cmd == "get_status") {
     gBleService.queueResponseJson(handleGetStatus(cmdId));
   } else if (cmd == "list_scripts") {
-    gBleService.queueResponseJson(handleListScripts(cmdId));
+    gBleService.queueResponseJson(handleListScripts(cmdId, reqObj));
   } else if (cmd == "submit_action") {
     gBleService.queueResponseJson(handleSubmitAction(cmdId, sessionId, reqObj, nowMs));
   } else if (cmd == "abort_run") {
