@@ -2312,6 +2312,8 @@ async function registerServiceWorker() {
   }
 
   try {
+    const hadController = Boolean(navigator.serviceWorker.controller);
+    let reloadingForSwUpdate = false;
     const reg = await navigator.serviceWorker.register('./sw.js', { scope: './' });
     const updateBadge = () => {
       if (navigator.serviceWorker.controller || reg.active) {
@@ -2328,7 +2330,13 @@ async function registerServiceWorker() {
     reg.addEventListener('updatefound', () => {
       reg.installing?.addEventListener('statechange', updateBadge);
     });
-    navigator.serviceWorker.addEventListener('controllerchange', updateBadge);
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      updateBadge();
+      if (hadController && !reloadingForSwUpdate && !bleClient.isConnected()) {
+        reloadingForSwUpdate = true;
+        window.location.reload();
+      }
+    });
   } catch (err) {
     els.swStatus.textContent = 'Offline Cache: Disabled';
     els.swStatus.className = 'badge badge-warn';
