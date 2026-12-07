@@ -1,6 +1,6 @@
 {
-  "name": "LilyGO Script Army Knife",
-  "short_name": "ScriptKnife",
+  "name": "LilyGO MultiTool",
+  "short_name": "MultiTool",
   "description": "Offline Web Bluetooth controller for LILYGO T-Dongle-S3",
   "start_url": "./index.html",
   "scope": "./",

@@ -7,7 +7,7 @@
 
 namespace {
 
-constexpr const char* kDefaultDeviceName = "ScriptKnife";
+constexpr const char* kDefaultDeviceName = "MultiTool";
 constexpr const char* kDefaultVolumeLabel = "TDONGLE";
 
 constexpr int64_t kKeyDelayMinMs = 2;

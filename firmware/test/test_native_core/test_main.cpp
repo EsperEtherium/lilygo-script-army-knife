@@ -390,7 +390,7 @@ void test_ble_framing_start_mid_message_and_mismatched_msgid(void) {
 
 void test_app_config_defaults_and_clamping(void) {
   const AppConfig def = defaultAppConfig();
-  TEST_ASSERT_EQUAL_STRING("ScriptKnife", def.deviceName.c_str());
+  TEST_ASSERT_EQUAL_STRING("MultiTool", def.deviceName.c_str());
   TEST_ASSERT_EQUAL_STRING("TDONGLE", def.volumeLabel.c_str());
   TEST_ASSERT_EQUAL_UINT16(8, def.keyDelayMs);
   TEST_ASSERT_EQUAL_UINT16(600, def.shellDelayMs);
@@ -414,7 +414,7 @@ void test_app_config_defaults_and_clamping(void) {
   })";
   TEST_ASSERT_TRUE(parseAppConfigJson(lowJson, low, err));
   TEST_ASSERT_EQUAL_STRING("", err.c_str());
-  TEST_ASSERT_EQUAL_STRING("ScriptKnife", low.deviceName.c_str());
+  TEST_ASSERT_EQUAL_STRING("MultiTool", low.deviceName.c_str());
   TEST_ASSERT_EQUAL_STRING("TDONGLE", low.volumeLabel.c_str());
   TEST_ASSERT_EQUAL_UINT16(2, low.keyDelayMs);
   TEST_ASSERT_EQUAL_UINT16(100, low.shellDelayMs);

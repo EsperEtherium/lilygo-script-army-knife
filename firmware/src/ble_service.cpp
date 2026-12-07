@@ -20,7 +20,7 @@ bool isAuthorizedConnDesc(const ble_gap_conn_desc& desc) {
 
 std::string clampBleDeviceName(const std::string& name) {
   if (name.empty()) {
-    return "ScriptKnife";
+    return "MultiTool";
   }
   if (name.size() <= kMaxGapDeviceNameLen) {
     return name;

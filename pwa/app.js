@@ -387,7 +387,7 @@ function renderConnectionAndStatus() {
     els.bleStatusBadge.textContent = 'Connecting...';
     els.bleStatusBadge.className = 'badge badge-warn';
   } else if (state.connected) {
-    els.bleStatusBadge.textContent = `Connected: ${state.deviceName || 'ScriptKnife'}`;
+    els.bleStatusBadge.textContent = `Connected: ${state.deviceName || 'MultiTool'}`;
     els.bleStatusBadge.className = 'badge badge-ok';
   } else {
     els.bleStatusBadge.textContent = 'Disconnected';
@@ -474,7 +474,7 @@ function renderRunState() {
     els.runStageBadge.textContent = STAGE_LABELS.idle;
     els.runStageBadge.className = 'badge badge-muted';
     if (!state.connected) {
-      els.runMeta.textContent = 'Connect to a paired ScriptKnife dongle to start.';
+      els.runMeta.textContent = 'Connect to a paired MultiTool dongle to start.';
     } else if (isBleEditMode()) {
       els.runMeta.textContent =
         'HID actions paused while BLE_EDIT mode is active. Return to RUN to run actions.';
@@ -2298,7 +2298,7 @@ async function handleSaveConfig(event) {
   }
 
   const configPayload = {
-    deviceName: els.cfgDeviceName.value.trim() || 'ScriptKnife',
+    deviceName: els.cfgDeviceName.value.trim() || 'MultiTool',
     volumeLabel: els.cfgVolumeLabel.value.trim() || 'TDONGLE',
     keyDelayMs: parseIntOr(els.cfgKeyDelay.value, 8),
     shellDelayMs: parseIntOr(els.cfgShellDelay.value, 600),

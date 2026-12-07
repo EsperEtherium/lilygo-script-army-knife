@@ -1,7 +1,7 @@
 REM Safe Notepad macro demo showing pauses, text, and key presses
 REM Focus Notepad or any text editor before running
 DEFAULT_DELAY 80
-STRINGLN === LilyGO ScriptKnife Macro Demo ===
+STRINGLN === LilyGO MultiTool Macro Demo ===
 DELAY 400
 STRINGLN Step 1: Typed with pauses
 DELAY 400

@@ -166,7 +166,7 @@ class ProjectArtifactsTest(unittest.TestCase):
         self.assertIn("cannot identify the UAC", combined)
         self.assertIn("Safely eject drive on PC first", combined)
         self.assertRegex(html, r"Milestone [34]")
-        self.assertRegex(sw_js, r"scriptknife-pwa-m4-v\d+")
+        self.assertRegex(sw_js, r"(?:scriptknife|multitool)-pwa-m4-v\d+")
 
         # Ensure zero innerHTML usage in app.js
         self.assertNotIn("innerHTML", app_js)

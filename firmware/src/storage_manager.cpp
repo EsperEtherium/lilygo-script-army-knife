@@ -536,7 +536,7 @@ bool StorageManager::begin(ModeController& modeCtrl) {
   config_ = defaultAppConfig();
   catalog_.clear();
   msc_.vendorID("LILYGO  ");
-  msc_.productID("ScriptKnife RO  ");
+  msc_.productID("MultiTool RO    ");
   msc_.productRevision("1.0 ");
   msc_.mediaPresent(false);
 
@@ -1383,7 +1383,7 @@ bool StorageManager::prepareMsc(bool writable) {
   mscAttached_.store(false, std::memory_order_release);
   mscWritable_.store(false, std::memory_order_release);
   msc_.vendorID("LILYGO  ");
-  msc_.productID(writable ? "ScriptKnife RW  " : "ScriptKnife RO  ");
+  msc_.productID(writable ? "MultiTool RW    " : "MultiTool RO    ");
   msc_.productRevision("1.0 ");
   msc_.onStartStop(&StorageManager::onMscStartStop);
   msc_.onRead(&StorageManager::onMscRead);

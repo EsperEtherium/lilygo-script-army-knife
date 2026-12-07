@@ -115,7 +115,7 @@ HidExecutor gHidExecutor(gUsbHidSink);
 std::unique_ptr<ActionDispatcher> gDispatcher;
 BleService gBleService;
 
-std::string gBleDeviceName = "ScriptKnife";
+std::string gBleDeviceName = "MultiTool";
 std::string gLastStatusText = "Ready";
 uint32_t gAwaitingButtonStartedMs = 0;
 bool gReportedSafeEject = false;
@@ -134,8 +134,10 @@ std::string resolveBleDeviceName(const AppConfig& cfg) {
   }
 
   std::string resolved;
-  if (cfg.deviceName.empty() || cfg.deviceName == "ScriptKnife") {
-    resolved = std::string("ScriptKnife-") + macSuffix;
+  if (cfg.deviceName.empty() ||
+      cfg.deviceName == "MultiTool" ||
+      cfg.deviceName == "ScriptKnife") {
+    resolved = std::string("MultiTool-") + macSuffix;
   } else {
     resolved = cfg.deviceName;
   }
@@ -1095,7 +1097,7 @@ void setup() {
   USB.PID(0x8153);
   USB.firmwareVersion(0x0100);
   USB.manufacturerName("LILYGO");
-  USB.productName("ScriptKnife");
+  USB.productName("MultiTool");
   USB.begin();
 
   uint32_t bootNonce = esp_random();
